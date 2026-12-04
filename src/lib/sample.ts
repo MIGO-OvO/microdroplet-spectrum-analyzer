@@ -246,3 +246,95 @@ export const SAMPLE_DROPLET_RESULT: AnalysisResponse = {
   usedCachedPreprocess: false,
   warnings: [],
 };
+
+// ------------------------------------------------------------- sampling map demo
+// Synthetic river sampling points for ?previewSamples=1 browser verification.
+const previewCurve = {
+  id: "preview-no2",
+  name: "NO2-",
+  updatedAt: "2026-11-29T10:00:00.000Z",
+  slope: 0.025,
+  intercept: 0.001,
+};
+
+function previewSample(
+  id: number,
+  name: string,
+  latitude: number,
+  longitude: number,
+  value: number,
+  startedAt: string,
+): import("../types").SamplingRecord {
+  return {
+    id,
+    name,
+    analyte: "NO2-",
+    savedAt: startedAt,
+    concentration: { value, unit: "μmol/L", curve: previewCurve, notices: [] },
+    source: {
+      path: `${name}.csv`,
+      fileName: `${name}-20261129.csv`,
+      signalColumn: 3,
+      timeColumn: 1,
+      metadata: {
+        key: name,
+        sampleId: name,
+        missionId: "preview-mission",
+        sampleName: null,
+        startedAt,
+        latitude,
+        longitude,
+        positionSource: "gps",
+        simulated: false,
+        outcome: "succeeded",
+        invalidPosition: false,
+        rowCount: 1800,
+      },
+    },
+    response: value * previewCurve.slope + previewCurve.intercept,
+    detectionCount: 24,
+    pointCount: 1800,
+    parameters: {
+      mode: "droplet",
+      preprocess: {
+        filterMode: "clip_smooth",
+        medianWindow: 5,
+        smoothWindow: 51,
+        smoothOrder: 3,
+        clippingPercentile: 98,
+        manualBaseline: 0,
+      },
+      plateau: {
+        thresholdLow: 0.1,
+        thresholdHigh: 0.5,
+        minLength: 5,
+        maxLength: 1000,
+        deviationThreshold: 20,
+      },
+      droplet: {
+        amplitudeBands: { lowMin: -0.07, lowMax: 0.01, highMin: 0.1, highMax: 0.5 },
+        minSegmentLength: 150,
+        maxSegmentLength: 0,
+        stabilityWindow: 15,
+        edgeTrimFraction: 0.08,
+        outlierSigma: 3,
+        allowSingleSidedReference: true,
+        despikeWindow: 5,
+        despikeSigma: 3,
+        noiseFactor: 6,
+        slopeFactor: 3,
+        clusterSeparationFactor: 2.5,
+        referenceGapFactor: 3,
+      },
+    },
+    warnings: [],
+  };
+}
+
+export const SAMPLE_MAP_RECORDS = [
+  previewSample(101, "hj261129-7", 25.315064, 110.420237, 1.11126, "2026-11-29T11:40:33Z"),
+  previewSample(102, "hj261129-5", 25.314998, 110.419996, 1.14853, "2026-11-29T11:32:10Z"),
+  previewSample(103, "hj261129-4", 25.315010, 110.420192, 1.20449, "2026-11-29T11:25:42Z"),
+  previewSample(104, "hj261129-3", 25.314919, 110.420029, 1.27322, "2026-11-29T11:18:05Z"),
+  previewSample(105, "hj261129-1", 25.314905, 110.419958, 2.07958, "2026-11-29T11:05:19Z"),
+];

@@ -3,7 +3,7 @@
 [![Tauri 2](https://img.shields.io/badge/Tauri-2-24C8DB?logo=tauri)](https://v2.tauri.app/)
 [![MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-[English](README.md) · [下载 v0.1.4](https://github.com/MIGO-OvO/microdroplet-spectrum-analyzer/releases/tag/v0.1.4)
+[English](README.md) · [下载 v0.1.5](https://github.com/MIGO-OvO/microdroplet-spectrum-analyzer/releases/tag/v0.1.5)
 
 面向微液滴光学测量的本地 Windows 分析工作台：导入信号、调整平滑、检测平台、放大复核并导出结果。
 实验数据仅在本机处理，不上传云端。
@@ -28,7 +28,7 @@
 - 滚轮缩放、拖动平移；调整平滑参数或过滤方式保留缩放，换文件或主动重置恢复全图。
 - 放大局部时从 Rust 获取细节；全局预览保留原始及处理后信号的极值。
 - 后台分析，调参停止 350 ms 后自动更新，只保留最新待执行请求。
-- 结果表每页 100 项，Excel 导出始终包含全部检测结果；图表可导出 PNG/SVG。
+- 结果表每页 100 项，Excel 导出始终包含全部检测结果；图表可导出 PNG/SVG；坐标轴使用导入时选择的列名，不再绘制图内标题，PNG 为 12 × 7 英寸（3600 × 2100 像素，300 DPI）。
 - 导出处理后波形 CSV：逐点保存本次分析范围内的原始信号与处理信号，保留原始时间或序号，不抽样。
 - 统计高平台平均长度、长度标准差和长度 RSD，概览、处理历史与 Excel 使用同一分析结果。
 - 自定义标题栏，支持拖动、最小化、最大化／还原及关闭。
@@ -157,7 +157,14 @@ npm run tauri -- build --bundles nsis
 感谢 Tauri、React、Vite、Lucide、calamine、csv、rust_xlsxwriter 和 Plotters。
 原 Python 实现保存在 Git 历史中。
 
-## v0.1.4 更新
+## v0.1.5 更新
+
+- 图表导出删除图内标题，坐标轴改用导入时选择的列名；图例更紧凑，刻度和轴标题同步放大。
+- PNG 固定为 3600 × 2100 像素、12 × 7 英寸、300 DPI，并写入 DPI 元数据；SVG 声明相同的物理尺寸。
+- 纵轴以信号为准，幅度区间只在靠近数据时扩展，避免默认高平台窗口把信号压成细条。
+- 详见 [v0.1.5 发布说明](docs/release-v0.1.5.md)。
+
+### v0.1.4
 
 - 删除重复副标题、参数说明段落和表格操作说明，通过分组、控件标签和选中态表达功能。
 - 平台与基线详情在选中区段后显示；缩放比例集中在图表工具栏。

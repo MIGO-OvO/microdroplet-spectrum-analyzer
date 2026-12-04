@@ -97,6 +97,25 @@ export function exportChart(path: string): Promise<{ path: string }> {
   return invoke("export_chart", { request: { path } });
 }
 
+export async function chooseMapFigurePath(
+  stem: string,
+  format: "png" | "svg",
+): Promise<string | null> {
+  const ext = format === "svg" ? "svg" : "png";
+  const filterName = format === "svg" ? "SVG 矢量科研图" : "PNG 高清科研图";
+  return save({
+    title: "导出科研采样分布图",
+    defaultPath: `${safeStem(stem)}_map.${ext}`,
+    filters: [{ name: filterName, extensions: [ext] }],
+  });
+}
+
+export function writeMapExport(path: string, bytes: Uint8Array): Promise<{ path: string }> {
+  return invoke("write_map_export", bytes, {
+    headers: { "x-export-path": encodeURIComponent(path) },
+  });
+}
+
 export function loadPlotView(resultId: number, xMin: number, xMax: number): Promise<PlotSeries> {
   return invoke("plot_view", { resultId, xMin, xMax });
 }

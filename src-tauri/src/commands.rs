@@ -273,3 +273,105 @@ pub async fn plot_view(
     .await
     .map_err(join_error)?
 }
+
+const MAX_MAP_EXPORT_BYTES: usize = 64 * 1024 * 1024;
+const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn percent_decode_utf8(input: &str) -> Result<String, String> {
+    let raw = input.as_bytes();
+    let mut out = Vec::with_capacity(raw.len());
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'%' {
+            let hi = raw.get(i + 1).copied().ok_or("导出路径编码无效。")?;
+            let lo = raw.get(i + 2).copied().ok_or("导出路径编码无效。")?;
+            let hex = |byte: u8| match byte {
+                b'0'..=b'9' => Ok(byte - b'0'),
+                b'a'..=b'f' => Ok(byte - b'a' + 10),
+                b'A'..=b'F' => Ok(byte - b'A' + 10),
+                _ => Err("导出路径包含无效转义字符。".to_owned()),
+            };
+            out.push((hex(hi)? << 4) | hex(lo)?);
+            i += 3;
+        } else {
+            out.push(raw[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "导出路径不是有效的 UTF-8 字符。".into())
+}
+
+pub fn save_map_export_bytes(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("请选择有效的导出文件路径。".into());
+    }
+    if bytes.is_empty() {
+        return Err("导出图像内容为空。".into());
+    }
+    if bytes.len() > MAX_MAP_EXPORT_BYTES {
+        return Err("导出图像超过 64 MB 限制。".into());
+    }
+    let extension = std::path::Path::new(trimmed)
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "png" => {
+            if !bytes.starts_with(PNG_MAGIC) {
+                return Err("导出的 PNG 数据格式无效。".into());
+            }
+        }
+        "svg" => {}
+        _ => return Err("科研采样图仅支持导出为 PNG 或 SVG。".into()),
+    }
+    std::fs::write(trimmed, bytes).map_err(|error| format!("无法写入科研图文件：{error}"))
+}
+
+#[tauri::command]
+pub async fn write_map_export(request: tauri::ipc::Request<'_>) -> Result<ExportResponse, String> {
+    let encoded_path = request
+        .headers()
+        .get("x-export-path")
+        .ok_or("缺少导出文件路径请求头。")?
+        .to_str()
+        .map_err(|_| "导出文件路径请求头编码无效。".to_owned())?;
+    let path = percent_decode_utf8(encoded_path)?;
+    let bytes = match request.body() {
+        tauri::ipc::InvokeBody::Raw(raw) => raw.clone(),
+        tauri::ipc::InvokeBody::Json(_) => return Err("导出命令需要原始二进制图像数据。".into()),
+    };
+    let export_path = path.clone();
+    tauri::async_runtime::spawn_blocking(move || save_map_export_bytes(&export_path, &bytes))
+        .await
+        .map_err(join_error)??;
+    Ok(ExportResponse { path })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_utf8_paths_and_validates_map_export_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let chinese = dir.path().join("漓江断面_600ppi.png");
+        let encoded = "%E6%BC%93%E6%B1%9F%E6%96%AD%E9%9D%A2_600ppi.png";
+        assert_eq!(percent_decode_utf8(encoded).unwrap(), "漓江断面_600ppi.png");
+
+        let mut fake_png = PNG_MAGIC.to_vec();
+        fake_png.extend_from_slice(b"IHDRDATA");
+        save_map_export_bytes(chinese.to_str().unwrap(), &fake_png).unwrap();
+        assert_eq!(std::fs::read(&chinese).unwrap(), fake_png);
+
+        let svg = dir.path().join("figure.svg");
+        save_map_export_bytes(svg.to_str().unwrap(), b"<svg></svg>").unwrap();
+        assert_eq!(std::fs::read(&svg).unwrap(), b"<svg></svg>");
+
+        assert!(
+            save_map_export_bytes(dir.path().join("bad.jpg").to_str().unwrap(), b"123").is_err()
+        );
+        assert!(save_map_export_bytes(chinese.to_str().unwrap(), b"not-png").is_err());
+    }
+}

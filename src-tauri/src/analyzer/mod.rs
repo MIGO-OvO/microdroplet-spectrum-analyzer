@@ -84,6 +84,31 @@ pub fn validate_request(dataset: &Dataset, request: &AnalysisRequest) -> Result<
     Ok(())
 }
 
+/// Exported axes carry the operator's own column headers. The index fallback has no
+/// source column, so it keeps a neutral sample-point title instead of inventing one.
+fn axis_labels(dataset: &Dataset) -> (String, String) {
+    let time_column = dataset
+        .time_column_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    let x_label = time_column.map(str::to_owned).unwrap_or_else(|| {
+        if dataset.time.is_some() {
+            "时间"
+        } else {
+            "数据点"
+        }
+        .to_owned()
+    });
+    let data_column = dataset.data_column_name.trim();
+    let y_label = if data_column.is_empty() {
+        "信号强度".to_owned()
+    } else {
+        data_column.to_owned()
+    };
+    (x_label, y_label)
+}
+
 /// Run one analysis pass.
 ///
 /// The preprocessing cache is keyed by `(dataset revision, preprocess params,
@@ -129,11 +154,14 @@ pub fn analyze_dataset(
         || Arc::new((start..end).map(|index| index as f64).collect()),
         |time| Arc::new(time[start..end].to_vec()),
     );
+    let (x_label, y_label) = axis_labels(dataset);
 
     let mut result = FullAnalysisResult {
         result_id: 0,
         request,
         has_real_time: dataset.time.is_some(),
+        x_label,
+        y_label,
         x,
         original: Arc::new(dataset.signal[start..end].to_vec()),
         processed: Arc::clone(&processed),
@@ -292,6 +320,8 @@ pub(crate) mod test_support {
             revision: 1,
             file_name: "test.csv".into(),
             columns: Vec::new(),
+            data_column_name: "Signal".into(),
+            time_column_name: None,
             signal: Arc::new(signal),
             time: None,
             dropped_rows: 0,
@@ -303,6 +333,8 @@ pub(crate) mod test_support {
             revision: 1,
             file_name: "test.csv".into(),
             columns: Vec::new(),
+            data_column_name: "Signal".into(),
+            time_column_name: Some("Time".into()),
             signal: Arc::new(signal),
             time: Some(Arc::new(time)),
             dropped_rows: 0,

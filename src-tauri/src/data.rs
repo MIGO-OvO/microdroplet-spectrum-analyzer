@@ -126,30 +126,35 @@ pub fn inspect(path: &str) -> Result<FileInspection, String> {
     let suggested_signal_column = find_column(
         &columns,
         &[
-            "voltage",
             "absorbance",
+            "voltage",
             "original_signal",
             "signal",
-            "电压",
             "吸光度",
+            "电压",
             "信号",
         ],
     );
-    let suggested_time_column = (!samples.is_empty())
-        .then(|| {
-            find_column(
-                &columns,
-                &[
-                    "source_timestamp_ms",
-                    "timestamp_ms",
-                    "frame_index",
-                    "time",
-                    "time_ms",
-                    "时间",
-                ],
-            )
+    let suggested_time_column = if columns.len() <= 1 {
+        None
+    } else {
+        find_column(&columns, &["frame_index"]).or_else(|| {
+            (!samples.is_empty())
+                .then(|| {
+                    find_column(
+                        &columns,
+                        &[
+                            "source_timestamp_ms",
+                            "timestamp_ms",
+                            "time",
+                            "time_ms",
+                            "时间",
+                        ],
+                    )
+                })
+                .flatten()
         })
-        .flatten();
+    };
     Ok(FileInspection {
         file_name: file_name(path),
         row_count: count,
@@ -217,11 +222,17 @@ pub fn load(
     {
         return Err("时间列必须单调递增（允许相同时间）；请整理时间顺序或使用数据点横轴。".into());
     }
+    let data_column_name = columns[request.data_column_index].name.clone();
+    let time_column_name = request
+        .time_column_index
+        .map(|index| columns[index].name.clone());
     Ok((
         Dataset {
             revision,
             file_name: file_name(path),
             columns,
+            data_column_name,
+            time_column_name,
             signal: Arc::new(signal),
             time: time.map(Arc::new),
             dropped_rows,
@@ -302,6 +313,8 @@ mod tests {
         assert_eq!(dataset.time.as_deref(), Some(&vec![0.0, 2.0]));
         assert_eq!(dataset.dropped_rows, 1);
         assert!(sample.is_none());
+        assert_eq!(dataset.data_column_name, "signal");
+        assert_eq!(dataset.time_column_name.as_deref(), Some("time"));
     }
 
     #[test]
@@ -319,7 +332,7 @@ mod tests {
         let inspection = inspect(&path).unwrap();
         assert_eq!(inspection.row_count, 5);
         assert_eq!(inspection.suggested_signal_column, Some(3));
-        assert_eq!(inspection.suggested_time_column, Some(2));
+        assert_eq!(inspection.suggested_time_column, Some(1));
         assert_eq!(inspection.samples.len(), 3);
         assert_eq!(inspection.samples[0].sample_name.as_deref(), Some("湖心"));
         assert_eq!(inspection.samples[1].latitude, None);
@@ -339,5 +352,32 @@ mod tests {
         assert_eq!(dataset.signal.as_slice(), &[0.25, 0.35]);
         assert_eq!(dataset.dropped_rows, 0);
         assert_eq!(metadata.unwrap().latitude, Some(25.1));
+    }
+
+    #[test]
+    fn inspect_prefers_absorbance_and_frame_index_defaults() {
+        let mut sample_csv = NamedTempFile::with_suffix(".csv").unwrap();
+        writeln!(
+            sample_csv,
+            "sample_id,frame_index,source_timestamp_ms,voltage,absorbance"
+        )
+        .unwrap();
+        writeln!(sample_csv, "a,0,10,0.25,0.42").unwrap();
+        let sample_inspection = inspect(&sample_csv.path().to_string_lossy()).unwrap();
+        assert_eq!(sample_inspection.suggested_signal_column, Some(4));
+        assert_eq!(sample_inspection.suggested_time_column, Some(1));
+
+        let mut plain_csv = NamedTempFile::with_suffix(".csv").unwrap();
+        writeln!(plain_csv, "frame_index,voltage,absorbance").unwrap();
+        writeln!(plain_csv, "0,0.25,0.42").unwrap();
+        let plain_inspection = inspect(&plain_csv.path().to_string_lossy()).unwrap();
+        assert_eq!(plain_inspection.suggested_signal_column, Some(2));
+        assert_eq!(plain_inspection.suggested_time_column, Some(0));
+
+        let mut single_col_csv = NamedTempFile::with_suffix(".csv").unwrap();
+        writeln!(single_col_csv, "frame_index").unwrap();
+        writeln!(single_col_csv, "0").unwrap();
+        let single_inspection = inspect(&single_col_csv.path().to_string_lossy()).unwrap();
+        assert_eq!(single_inspection.suggested_time_column, None);
     }
 }

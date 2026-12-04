@@ -472,6 +472,10 @@ pub struct Dataset {
     pub revision: u64,
     pub file_name: String,
     pub columns: Vec<ColumnInfo>,
+    /// Header of the selected signal column, reused as the exported y-axis title.
+    pub data_column_name: String,
+    /// Header of the selected time column, reused as the exported x-axis title.
+    pub time_column_name: Option<String>,
     pub signal: Arc<Vec<f64>>,
     pub time: Option<Arc<Vec<f64>>>,
     pub dropped_rows: usize,
@@ -482,6 +486,9 @@ pub struct FullAnalysisResult {
     pub result_id: u64,
     pub request: AnalysisRequest,
     pub has_real_time: bool,
+    /// Axis titles copied from the columns chosen at import; never inferred from mode.
+    pub x_label: String,
+    pub y_label: String,
     pub x: Arc<Vec<f64>>,
     pub original: Arc<Vec<f64>>,
     /// Detection signal; physical levels are measured on the original signal.

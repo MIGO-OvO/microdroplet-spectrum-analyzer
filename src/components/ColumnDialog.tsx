@@ -22,8 +22,13 @@ export function ColumnDialog({ inspection, initial, coordinatesByWindow, busy, o
   const [drafts, setDrafts] = useState<Record<string, CoordinateDraft>>({});
   const draft = drafts[sampleKey] ?? coordinateDraft(coordinatesByWindow[sampleKey]);
   const coordinates = readCoordinateDraft(draft);
-  const [signalColumn, setSignalColumn] = useState(initial?.signalColumn ?? inspection.suggestedSignalColumn ?? inspection.columns[0]?.index ?? 0);
-  const [timeColumn, setTimeColumn] = useState<number | "">(initial ? initial.timeColumn ?? "" : inspection.suggestedTimeColumn ?? "");
+  const defaultTimeColumn = inspection.suggestedTimeColumn ?? null;
+  const defaultSignalColumn = inspection.suggestedSignalColumn
+    ?? inspection.columns.find((column) => column.index !== defaultTimeColumn)?.index
+    ?? inspection.columns[0]?.index
+    ?? 0;
+  const [signalColumn, setSignalColumn] = useState(initial?.signalColumn ?? defaultSignalColumn);
+  const [timeColumn, setTimeColumn] = useState<number | "">(initial ? initial.timeColumn ?? "" : defaultTimeColumn ?? "");
   const signalSelect = useRef<HTMLSelectElement>(null);
 
   useEffect(() => {

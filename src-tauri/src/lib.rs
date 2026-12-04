@@ -30,6 +30,7 @@ pub fn run() {
             commands::export_results,
             commands::export_waveform,
             commands::export_chart,
+            commands::write_map_export,
             commands::save_sample,
             sample_store::list_samples,
             satellite::satellite_tile,

@@ -5,7 +5,7 @@
 [![Rust](https://img.shields.io/badge/Rust-2024-000000?logo=rust)](https://www.rust-lang.org/)
 [![MIT](https://img.shields.io/badge/License-MIT-blue)](LICENSE)
 
-[简体中文](README.zh-CN.md) · [Download v0.1.4](https://github.com/MIGO-OvO/microdroplet-spectrum-analyzer/releases/tag/v0.1.4)
+[简体中文](README.zh-CN.md) · [Download v0.1.5](https://github.com/MIGO-OvO/microdroplet-spectrum-analyzer/releases/tag/v0.1.5)
 
 ## Overview
 
@@ -36,7 +36,8 @@ Windows 10/11 x64 is the release target. The installer is unsigned; organization
   Original and processed extrema are preserved in the preview envelope.
 - Background analysis with 350 ms debounce, latest-pending-request coalescing, and preprocessing reuse.
 - A paginated result table (100 rows/page); Excel export always includes all detected results.
-- PNG/SVG export of the complete analysis, independent of the interactive viewport.
+- PNG/SVG export of the complete analysis, independent of the interactive viewport. Axes use the imported
+  column names, the in-figure title is omitted, and the PNG is a 12 × 7 in (3600 × 2100 px) 300 dpi figure.
 - Full-resolution waveform CSV with original and processed signals for the selected analysis range, retaining the source time or sample indices.
 - Mean high-platform length, population standard deviation and length RSD in the summary, history records and Excel export.
 - A calibration tab with weighted linear regression, and a mode-agnostic concentration read-out: any saved
@@ -187,7 +188,14 @@ Share only anonymized or synthetic data you are authorized to publish. Contribut
 Built with Tauri, React, Vite, Lucide, calamine, csv, rust_xlsxwriter, and Plotters.
 The prior Python application is preserved in Git history.
 
-## v0.1.4
+## v0.1.5
+
+Chart exports omit the in-figure title, name both axes after the columns chosen at import, and use a compact
+legend with larger ticks on a 12 × 7 in canvas. PNG files declare 300 dpi; SVG declares the same physical size.
+Vertical framing follows the signal, so wide amplitude windows no longer squash it.
+See [release notes](docs/release-v0.1.5.md).
+
+### v0.1.4
 
 Removes repeated subtitles and persistent instructions from the analysis, calibration, history and column-selection views.
 Controls, grouping and selection states explain the workflow; selecting a segment opens its baseline details.

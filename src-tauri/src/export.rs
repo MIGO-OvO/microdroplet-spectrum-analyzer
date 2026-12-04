@@ -1,4 +1,8 @@
-use std::{fs::File, io::Write, path::Path};
+use std::{
+    fs::{self, File},
+    io::Write,
+    path::Path,
+};
 
 use plotters::coord::Shift;
 use plotters::prelude::*;
@@ -7,6 +11,79 @@ use rust_xlsxwriter::Workbook;
 use crate::models::{
     AnalysisMode, DropletMeasurement, FullAnalysisResult, SegmentKind, StableSegment,
 };
+
+/// Export canvas: 12 × 7 in at 300 dpi, the size a journal figure is usually printed at.
+const CHART_WIDTH: u32 = 3600;
+const CHART_HEIGHT: u32 = 2100;
+const CHART_DPI: u32 = 300;
+const CHART_WIDTH_INCHES: f64 = 12.0;
+const CHART_HEIGHT_INCHES: f64 = 7.0;
+/// Keep the bounded rendering sample dense enough for the higher-resolution canvas.
+const CHART_SAMPLE_LIMIT: usize = 100_000;
+
+static TEXT_COLOR: RGBColor = RGBColor(48, 61, 70);
+static AXIS_COLOR: RGBColor = RGBColor(102, 117, 126);
+static GRID_COLOR: RGBColor = RGBColor(231, 237, 241);
+static GRID_BOLD_COLOR: RGBColor = RGBColor(209, 219, 226);
+static ORIGINAL_COLOR: RGBColor = RGBColor(132, 146, 156);
+static PROCESSED_COLOR: RGBColor = RGBColor(20, 125, 154);
+static PLATFORM_COLOR: RGBColor = RGBColor(36, 134, 106);
+static BOTTOM_COLOR: RGBColor = RGBColor(22, 104, 193);
+static UNKNOWN_COLOR: RGBColor = RGBColor(182, 114, 22);
+static MEASUREMENT_COLOR: RGBColor = RGBColor(217, 76, 61);
+static DELTA_COLOR: RGBColor = RGBColor(162, 64, 122);
+
+/// Prefer the Windows CJK face so column headers exported in Chinese stay readable.
+/// Plotters falls back to the generic sans-serif family when the face is unavailable, so
+/// a machine without it still exports rather than returning a font error.
+const CHART_FONT_FAMILY: &str = "Microsoft YaHei";
+
+fn chart_font(size: f64) -> FontDesc<'static> {
+    (CHART_FONT_FAMILY, size).into_font()
+}
+
+/// Compact, locale-neutral tick text: thousands separators for large values, trimmed
+/// decimals for small ones, and scientific notation only when the axis needs it.
+fn format_tick(value: f64) -> String {
+    if !value.is_finite() {
+        return String::new();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    let magnitude = value.abs();
+    if !(1e-4..1e7).contains(&magnitude) {
+        return format!("{value:.3e}");
+    }
+    let decimals = (6.0 - magnitude.log10().floor()).clamp(0.0, 9.0) as usize;
+    let mut text = format!("{value:.decimals$}");
+    if text.contains('.') {
+        while text.ends_with('0') {
+            text.pop();
+        }
+        if text.ends_with('.') {
+            text.pop();
+        }
+    }
+    let negative = text.starts_with('-');
+    let unsigned = text.trim_start_matches('-');
+    let (integer, fraction) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    let mut grouped = String::with_capacity(text.len() + integer.len() / 3);
+    if negative {
+        grouped.push('-');
+    }
+    for (index, digit) in integer.chars().enumerate() {
+        if index > 0 && (integer.len() - index) % 3 == 0 {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    if !fraction.is_empty() {
+        grouped.push('.');
+        grouped.push_str(fraction);
+    }
+    grouped
+}
 
 fn excel_error(error: impl std::fmt::Display) -> String {
     format!("无法写入 Excel 文件：{error}")
@@ -434,7 +511,7 @@ where
     root.fill(&WHITE)
         .map_err(|error| format!("无法初始化图表：{error:?}"))?;
     let (mut x_min, mut x_max) = finite_bounds(result.x.iter().copied()).unwrap_or((0.0, 1.0));
-    let (mut y_min, mut y_max) = finite_bounds(
+    let (data_min, data_max) = finite_bounds(
         result
             .original
             .iter()
@@ -442,11 +519,26 @@ where
             .chain(result.processed.iter().copied()),
     )
     .unwrap_or((0.0, 1.0));
+    let mut y_min = data_min;
+    let mut y_max = data_max;
     if result.request.mode == AnalysisMode::Droplet
         && let Some(bands) = &result.request.droplet.amplitude_bands
     {
-        y_min = y_min.min(bands.low_min);
-        y_max = y_max.max(bands.high_max);
+        // A configured window may sit far above the measured signal (the defaults reach
+        // 0.5). Only admit boundaries near the data, otherwise the signal is squashed
+        // into a thin strip; the band fills are clipped to the data frame regardless.
+        let data_span = data_max - data_min;
+        let reach = if data_span.abs() < f64::EPSILON {
+            0.5
+        } else {
+            data_span * 0.25
+        };
+        for boundary in [bands.low_min, bands.low_max, bands.high_min, bands.high_max] {
+            if boundary >= data_min - reach && boundary <= data_max + reach {
+                y_min = y_min.min(boundary);
+                y_max = y_max.max(boundary);
+            }
+        }
     }
     if (x_max - x_min).abs() < f64::EPSILON {
         x_min -= 0.5;
@@ -461,27 +553,28 @@ where
         y_max += padding;
     }
 
-    let title = match result.request.mode {
-        AnalysisMode::Plateau => "Microdroplet Spectrum Analysis — Plateau Detection",
-        AnalysisMode::Droplet => "Microdroplet Spectrum Analysis — Dual-State Droplet Δ",
-    };
+    // No in-figure title: the exported file carries only the operator's data and column
+    // headers, so it can be dropped straight into a report or manuscript.
     let mut chart = ChartBuilder::on(&root)
-        .caption(title, ("sans-serif", 30))
-        .margin(28)
-        .x_label_area_size(48)
-        .y_label_area_size(64)
+        .margin(45)
+        .x_label_area_size(140)
+        .y_label_area_size(190)
         .build_cartesian_2d(x_min..x_max, y_min..y_max)
         .map_err(|error| format!("无法创建图表坐标系：{error:?}"))?;
+    let tick_formatter = |value: &f64| format_tick(*value);
     chart
         .configure_mesh()
-        .x_desc(if result.has_real_time {
-            "Time"
-        } else {
-            "Data point"
-        })
-        .y_desc("Signal intensity")
-        .light_line_style(RGBColor(220, 227, 232))
-        .axis_style(RGBColor(88, 104, 115))
+        .x_labels(10)
+        .y_labels(8)
+        .x_desc(result.x_label.as_str())
+        .y_desc(result.y_label.as_str())
+        .label_style(chart_font(30.0).color(&TEXT_COLOR))
+        .axis_desc_style(chart_font(38.0).color(&TEXT_COLOR))
+        .x_label_formatter(&tick_formatter)
+        .y_label_formatter(&tick_formatter)
+        .light_line_style(GRID_COLOR)
+        .bold_line_style(GRID_BOLD_COLOR)
+        .axis_style(AXIS_COLOR)
         .draw()
         .map_err(|error| format!("无法绘制图表网格：{error:?}"))?;
 
@@ -497,13 +590,13 @@ where
             .map_err(|error| format!("无法绘制检测区间：{error:?}"))?;
     }
 
-    let indices = chart_indices(result.original.len(), 50_000);
+    let indices = chart_indices(result.original.len(), CHART_SAMPLE_LIMIT);
     if result.request.mode == AnalysisMode::Droplet
         && let Some(bands) = &result.request.droplet.amplitude_bands
     {
         for (lower, upper, color) in [
-            (bands.low_min, bands.low_max, RGBColor(22, 104, 193)),
-            (bands.high_min, bands.high_max, RGBColor(36, 134, 106)),
+            (bands.low_min, bands.low_max, BOTTOM_COLOR),
+            (bands.high_min, bands.high_max, PLATFORM_COLOR),
         ] {
             chart
                 .draw_series(std::iter::once(Rectangle::new(
@@ -515,7 +608,7 @@ where
                 chart
                     .draw_series(LineSeries::new(
                         [(x_min, value), (x_max, value)],
-                        color.mix(0.5),
+                        color.mix(0.5).stroke_width(2),
                     ))
                     .map_err(|error| format!("无法绘制幅度边界：{error:?}"))?;
             }
@@ -526,17 +619,17 @@ where
             indices
                 .iter()
                 .map(|index| (result.x[*index], result.original[*index])),
-            RGBColor(151, 165, 174),
+            ORIGINAL_COLOR.stroke_width(2),
         ))
         .map_err(|error| format!("无法绘制原始信号：{error:?}"))?
         .label("Original signal")
-        .legend(|(x, y)| PathElement::new([(x, y), (x + 24, y)], RGBColor(151, 165, 174)));
+        .legend(|(x, y)| PathElement::new([(x, y), (x + 34, y)], ORIGINAL_COLOR.stroke_width(2)));
     chart
         .draw_series(LineSeries::new(
             indices
                 .iter()
                 .map(|index| (result.x[*index], result.processed[*index])),
-            RGBColor(20, 125, 154),
+            PROCESSED_COLOR.stroke_width(4),
         ))
         .map_err(|error| format!("无法绘制处理后信号：{error:?}"))?
         .label(if result.request.mode == AnalysisMode::Droplet {
@@ -544,7 +637,7 @@ where
         } else {
             "Processed signal"
         })
-        .legend(|(x, y)| PathElement::new([(x, y), (x + 24, y)], RGBColor(20, 125, 154)));
+        .legend(|(x, y)| PathElement::new([(x, y), (x + 34, y)], PROCESSED_COLOR.stroke_width(4)));
 
     match result.request.mode {
         AnalysisMode::Plateau => {
@@ -552,7 +645,7 @@ where
                 .draw_series(result.plateau_features.iter().map(|feature| {
                     Circle::new(
                         (feature.center, feature.height),
-                        5,
+                        7,
                         RGBColor(214, 144, 39).filled(),
                     )
                 }))
@@ -560,7 +653,7 @@ where
         }
         AnalysisMode::Droplet => {
             // One marker per stable segment, coloured by the classified state, plus a
-            // Evidence markers for both states, plus high-centered delta lines.
+            // ring per high-centred droplet and its local baseline delta.
             let platform: Vec<(f64, f64)> = result
                 .stable_segments
                 .iter()
@@ -580,9 +673,9 @@ where
                 .map(|segment| (segment.center, segment.level))
                 .collect();
             for (label, color, points) in [
-                ("High (H)", RGBColor(36, 134, 106), platform),
-                ("Low baseline (L)", RGBColor(20, 125, 154), bottom),
-                ("Unknown", RGBColor(182, 114, 22), unknown),
+                ("High (H)", PLATFORM_COLOR, platform),
+                ("Low baseline (L)", BOTTOM_COLOR, bottom),
+                ("Unknown", UNKNOWN_COLOR, unknown),
             ] {
                 if points.is_empty() {
                     continue;
@@ -591,30 +684,28 @@ where
                     .draw_series(
                         points
                             .iter()
-                            .map(|(x, y)| Circle::new((*x, *y), 4, color.filled())),
+                            .map(|(x, y)| Circle::new((*x, *y), 6, color.filled())),
                     )
                     .map_err(|error| format!("无法绘制稳定区段标记：{error:?}"))?
                     .label(label)
-                    .legend(move |(x, y)| Circle::new((x + 12, y), 4, color.filled()));
+                    .legend(move |(x, y)| Circle::new((x + 17, y), 6, color.filled()));
             }
             chart
                 .draw_series(result.droplet_measurements.iter().map(|measurement| {
                     Circle::new(
                         (measurement.center, measurement.high_level),
-                        7,
-                        RGBColor(217, 76, 61).stroke_width(2),
+                        10,
+                        MEASUREMENT_COLOR.stroke_width(4),
                     )
                 }))
                 .map_err(|error| format!("无法绘制液滴标记：{error:?}"))?
                 .label("High measurement (H)")
-                .legend(|(x, y)| {
-                    Circle::new((x + 12, y), 7, RGBColor(217, 76, 61).stroke_width(2))
-                });
+                .legend(|(x, y)| Circle::new((x + 17, y), 10, MEASUREMENT_COLOR.stroke_width(4)));
             chart
                 .draw_series(result.droplet_measurements.iter().map(|m| {
                     PathElement::new(
                         vec![(m.center, m.high_level), (m.center, m.baseline_reference)],
-                        RGBColor(162, 64, 122).stroke_width(2),
+                        DELTA_COLOR.stroke_width(3),
                     )
                 }))
                 .map_err(|error| format!("无法绘制高平台基线差：{error:?}"))?;
@@ -623,8 +714,11 @@ where
 
     chart
         .configure_series_labels()
-        .background_style(WHITE.mix(0.92))
-        .border_style(RGBColor(194, 204, 211))
+        .label_font(chart_font(30.0).color(&TEXT_COLOR))
+        .legend_area_size(34)
+        .margin(12)
+        .background_style(WHITE.mix(0.94))
+        .border_style(RGBColor(198, 208, 215))
         .position(SeriesLabelPosition::UpperRight)
         .draw()
         .map_err(|error| format!("无法绘制图例：{error:?}"))?;
@@ -632,8 +726,108 @@ where
         .map_err(|error| format!("无法完成图表导出：{error:?}"))
 }
 
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = u32::MAX;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = if crc & 1 == 1 {
+                (crc >> 1) ^ 0xEDB8_8320
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    !crc
+}
+
+/// Offset of a chunk's length field, or None when the chunk is absent.
+fn png_chunk(bytes: &[u8], kind: &[u8; 4]) -> Option<usize> {
+    let mut offset = PNG_SIGNATURE.len();
+    while offset + 12 <= bytes.len() {
+        let length = u32::from_be_bytes(bytes.get(offset..offset + 4)?.try_into().ok()?) as usize;
+        if bytes.get(offset + 4..offset + 8)? == kind.as_slice() {
+            return Some(offset);
+        }
+        offset = offset.checked_add(12 + length)?;
+    }
+    None
+}
+
+/// plotters' bitmap backend has no DPI concept, so declare the physical resolution with
+/// a pHYs chunk. This keeps 3600 × 2100 px a 12 × 7 in figure at 300 dpi when placed
+/// into Word, Illustrator, or a print pipeline.
+fn tag_png_dpi(path: &Path, dpi: u32) -> Result<(), String> {
+    let bytes = fs::read(path).map_err(|error| format!("无法读取图表文件：{error}"))?;
+    if !bytes.starts_with(PNG_SIGNATURE) {
+        return Err("导出的图表不是有效的 PNG 文件。".into());
+    }
+    if png_chunk(&bytes, b"pHYs").is_some() {
+        return Ok(());
+    }
+    let ihdr = png_chunk(&bytes, b"IHDR").ok_or("导出的 PNG 缺少 IHDR 数据块。")?;
+    let ihdr_length = u32::from_be_bytes(
+        bytes[ihdr..ihdr + 4]
+            .try_into()
+            .map_err(|_| "PNG 数据块损坏。")?,
+    ) as usize;
+    let insert_at = ihdr
+        .checked_add(12 + ihdr_length)
+        .filter(|offset| *offset <= bytes.len())
+        .ok_or("导出的 PNG 数据块损坏。")?;
+    let pixels_per_metre = (f64::from(dpi) / 0.0254).round() as u32;
+    let mut chunk = Vec::with_capacity(21);
+    chunk.extend_from_slice(&9u32.to_be_bytes());
+    chunk.extend_from_slice(b"pHYs");
+    chunk.extend_from_slice(&pixels_per_metre.to_be_bytes());
+    chunk.extend_from_slice(&pixels_per_metre.to_be_bytes());
+    chunk.push(1); // unit: metre
+    let checksum = crc32(&chunk[4..17]);
+    chunk.extend_from_slice(&checksum.to_be_bytes());
+
+    let mut tagged = Vec::with_capacity(bytes.len() + chunk.len());
+    tagged.extend_from_slice(&bytes[..insert_at]);
+    tagged.extend_from_slice(&chunk);
+    tagged.extend_from_slice(&bytes[insert_at..]);
+    fs::write(path, tagged).map_err(|error| format!("无法写入图表 DPI 信息：{error}"))
+}
+
+/// The vector backend writes pixel-sized width/height attributes. Give the SVG the same
+/// 12 × 7 in physical page as the 300 dpi PNG so both exports import at the same size.
+fn set_svg_physical_size(path: &Path) -> Result<(), String> {
+    let svg = fs::read_to_string(path).map_err(|error| format!("无法读取图表文件：{error}"))?;
+    let start = svg.find("<svg").ok_or("导出的图表不是有效的 SVG 文件。")?;
+    let end = svg[start..]
+        .find('>')
+        .map(|offset| start + offset)
+        .ok_or("导出的 SVG 根元素不完整。")?;
+    let original = &svg[start..=end];
+    let sized = original
+        .replacen(
+            &format!("width=\"{CHART_WIDTH}\""),
+            &format!("width=\"{CHART_WIDTH_INCHES}in\""),
+            1,
+        )
+        .replacen(
+            &format!("height=\"{CHART_HEIGHT}\""),
+            &format!("height=\"{CHART_HEIGHT_INCHES}in\""),
+            1,
+        );
+    if sized == original {
+        return Err("无法写入 SVG 物理尺寸。".into());
+    }
+    let mut output = String::with_capacity(svg.len() + 8);
+    output.push_str(&svg[..start]);
+    output.push_str(&sized);
+    output.push_str(&svg[end + 1..]);
+    fs::write(path, output).map_err(|error| format!("无法写入 SVG 物理尺寸：{error}"))
+}
+
 pub fn export_chart(result: &FullAnalysisResult, path: &str) -> Result<(), String> {
     let path_object = Path::new(path);
+    let size = (CHART_WIDTH, CHART_HEIGHT);
     match path_object
         .extension()
         .and_then(|extension| extension.to_str())
@@ -641,14 +835,14 @@ pub fn export_chart(result: &FullAnalysisResult, path: &str) -> Result<(), Strin
         .to_ascii_lowercase()
         .as_str()
     {
-        "png" => draw_chart(
-            BitMapBackend::new(path, (1800, 1050)).into_drawing_area(),
-            result,
-        ),
-        "svg" => draw_chart(
-            SVGBackend::new(path, (1800, 1050)).into_drawing_area(),
-            result,
-        ),
+        "png" => {
+            draw_chart(BitMapBackend::new(path, size).into_drawing_area(), result)?;
+            tag_png_dpi(path_object, CHART_DPI)
+        }
+        "svg" => {
+            draw_chart(SVGBackend::new(path, size).into_drawing_area(), result)?;
+            set_svg_physical_size(path_object)
+        }
         _ => Err("图表仅支持导出为 PNG 或 SVG。".into()),
     }
 }
@@ -669,6 +863,8 @@ mod tests {
             revision: 1,
             file_name: "fixture.csv".into(),
             columns: Vec::new(),
+            data_column_name: "Signal".into(),
+            time_column_name: None,
             signal: Arc::new(signal),
             time: None,
             dropped_rows: 0,
@@ -887,5 +1083,132 @@ mod tests {
             statistics.get_value((3, 1)),
             Some(&Data::Float(result.droplet_statistics.length_rsd.unwrap()))
         );
+    }
+
+    fn chart_fixture() -> Dataset {
+        let mut signal = vec![0.0; 60];
+        signal.extend(vec![0.3; 80]);
+        signal.extend(vec![0.0; 60]);
+        signal.extend(vec![0.3; 80]);
+        signal.extend(vec![0.0; 60]);
+        let mut dataset = fixture_dataset(signal);
+        let sample_count = dataset.signal.len();
+        dataset.time = Some(Arc::new(
+            (0..sample_count)
+                .map(|index| 100.0 + index as f64 * 0.5)
+                .collect(),
+        ));
+        dataset.data_column_name = "信号强度 (a.u.)".into();
+        dataset.time_column_name = Some("采集时间 (s)".into());
+        dataset
+    }
+
+    #[test]
+    fn chart_axes_use_selected_column_names_and_have_no_figure_title() {
+        let directory = tempdir().expect("temporary export directory");
+        let dataset = chart_fixture();
+        let (result, _) = analyze_dataset(&dataset, &AnalysisRequest::default(), None);
+        assert_eq!(result.x_label, "采集时间 (s)");
+        assert_eq!(result.y_label, "信号强度 (a.u.)");
+
+        let path = directory.path().join("axes.svg");
+        export_chart(&result, path.to_str().unwrap()).expect("SVG export");
+        let svg = std::fs::read_to_string(path).expect("SVG text");
+        assert!(svg.contains("采集时间 (s)"), "x axis column name missing");
+        assert!(
+            svg.contains("信号强度 (a.u.)"),
+            "y axis column name missing"
+        );
+        assert!(!svg.contains("Microdroplet Spectrum Analysis"));
+        assert!(!svg.contains("Dual-State Droplet"));
+        // The vector file declares the same 12 × 7 in page as the 300 dpi PNG.
+        assert!(svg.contains("width=\"12in\""));
+        assert!(svg.contains("height=\"7in\""));
+        assert!(svg.contains(&format!("viewBox=\"0 0 {CHART_WIDTH} {CHART_HEIGHT}\"")));
+    }
+
+    #[test]
+    fn chart_without_a_time_column_names_the_sample_index_axis() {
+        let directory = tempdir().expect("temporary export directory");
+        let dataset = fixture_dataset(vec![0.0, 0.3, 0.0, 0.3]);
+        let (result, _) = analyze_dataset(&dataset, &AnalysisRequest::default(), None);
+        assert_eq!(result.x_label, "数据点");
+        assert_eq!(result.y_label, "Signal");
+        let path = directory.path().join("index.svg");
+        export_chart(&result, path.to_str().unwrap()).expect("SVG export");
+        let svg = std::fs::read_to_string(path).expect("SVG text");
+        assert!(svg.contains("数据点"));
+        assert!(svg.contains("Signal"));
+    }
+
+    #[test]
+    fn png_chart_is_12_by_7_inches_at_300_dpi() {
+        let directory = tempdir().expect("temporary export directory");
+        let dataset = chart_fixture();
+        let (result, _) = analyze_dataset(&dataset, &AnalysisRequest::default(), None);
+        let path = directory.path().join("dpi.png");
+        export_chart(&result, path.to_str().unwrap()).expect("PNG export");
+
+        let bytes = std::fs::read(&path).expect("PNG bytes");
+        assert!(bytes.starts_with(PNG_SIGNATURE));
+        let ihdr = png_chunk(&bytes, b"IHDR").expect("IHDR chunk");
+        assert_eq!(&bytes[ihdr + 4..ihdr + 8], b"IHDR");
+        let width = u32::from_be_bytes(bytes[ihdr + 8..ihdr + 12].try_into().unwrap());
+        let height = u32::from_be_bytes(bytes[ihdr + 12..ihdr + 16].try_into().unwrap());
+        assert_eq!((width, height), (CHART_WIDTH, CHART_HEIGHT));
+
+        let phys = png_chunk(&bytes, b"pHYs").expect("pHYs chunk");
+        assert_eq!(&bytes[phys + 4..phys + 8], b"pHYs");
+        let x_ppu = u32::from_be_bytes(bytes[phys + 8..phys + 12].try_into().unwrap());
+        let y_ppu = u32::from_be_bytes(bytes[phys + 12..phys + 16].try_into().unwrap());
+        assert_eq!((x_ppu, y_ppu, bytes[phys + 16]), (11_811, 11_811, 1));
+
+        // Tagging an already-tagged file must be a no-op, never a duplicate chunk.
+        let length = bytes.len();
+        tag_png_dpi(&path, CHART_DPI).expect("re-tag PNG");
+        assert_eq!(std::fs::read(&path).unwrap().len(), length);
+    }
+
+    #[test]
+    fn imported_column_names_reach_the_exported_chart() {
+        use crate::models::LoadDataRequest;
+
+        let directory = tempdir().expect("temporary export directory");
+        let csv_path = directory.path().join("sample.csv");
+        std::fs::write(
+            &csv_path,
+            "采集时间 (s),信号强度 (V)\n0,0\n1,0.3\n2,0\n3,0.3\n4,0\n5,0\n",
+        )
+        .expect("fixture CSV");
+        let (dataset, _) = crate::data::load(
+            &LoadDataRequest {
+                path: csv_path.to_string_lossy().into_owned(),
+                data_column_index: 1,
+                time_column_index: Some(0),
+                sample_key: None,
+            },
+            1,
+        )
+        .expect("imported dataset");
+        assert_eq!(dataset.data_column_name, "信号强度 (V)");
+        assert_eq!(dataset.time_column_name.as_deref(), Some("采集时间 (s)"));
+
+        let (result, _) = analyze_dataset(&dataset, &AnalysisRequest::default(), None);
+        let path = directory.path().join("imported.svg");
+        export_chart(&result, path.to_str().unwrap()).expect("SVG export");
+        let svg = std::fs::read_to_string(path).expect("SVG text");
+        assert!(svg.contains("采集时间 (s)"));
+        assert!(svg.contains("信号强度 (V)"));
+    }
+
+    #[test]
+    fn tick_labels_stay_compact_and_group_thousands() {
+        assert_eq!(format_tick(0.0), "0");
+        assert_eq!(format_tick(0.05), "0.05");
+        assert_eq!(format_tick(-0.00012), "-0.00012");
+        assert_eq!(format_tick(1.234567), "1.234567");
+        assert_eq!(format_tick(1_000.5), "1,000.5");
+        assert_eq!(format_tick(50_000.0), "50,000");
+        assert_eq!(format_tick(12_345_678.0), "1.235e7");
     }
 }
