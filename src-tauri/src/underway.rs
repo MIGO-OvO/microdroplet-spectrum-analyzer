@@ -133,11 +133,62 @@ impl TrackDataset {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoAssociationStatus {
+    Interpolated,
+    Exact,
+    Simulated,
+    GpsLost,
+    TrackGapExceeded,
+    BeforeTrackStart,
+    AfterTrackEnd,
+    MissingDetectTimestamp,
+    NoTrack,
+}
+
+impl GeoAssociationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interpolated => "interpolated",
+            Self::Exact => "exact",
+            Self::Simulated => "simulated",
+            Self::GpsLost => "gps_lost",
+            Self::TrackGapExceeded => "track_gap_exceeded",
+            Self::BeforeTrackStart => "before_track_start",
+            Self::AfterTrackEnd => "after_track_end",
+            Self::MissingDetectTimestamp => "missing_detect_timestamp",
+            Self::NoTrack => "no_track",
+        }
+    }
+
+    pub fn zh_label(self) -> &'static str {
+        match self {
+            Self::Interpolated => "已轨迹插值",
+            Self::Exact => "轨迹精确匹配",
+            Self::Simulated => "模拟轨迹匹配",
+            Self::GpsLost => "GPS丢失",
+            Self::TrackGapExceeded => "轨迹间隔超限",
+            Self::BeforeTrackStart => "早于轨迹起点",
+            Self::AfterTrackEnd => "晚于轨迹终点",
+            Self::MissingDetectTimestamp => "缺少检测时间戳",
+            Self::NoTrack => "未加载轨迹",
+        }
+    }
+}
+
+impl std::fmt::Display for GeoAssociationStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DropletGeoAssociation {
     pub measurement_number: usize,
     pub high_segment: usize,
+    pub loop_index: Option<i64>,
     pub detect_time_ms: Option<f64>,
     pub tee_mix_time_ms: Option<f64>,
     pub intake_time_ms: Option<f64>,
@@ -148,7 +199,7 @@ pub struct DropletGeoAssociation {
     pub simulated: bool,
     pub preroll_used: bool,
     pub track_gap_s: Option<f64>,
-    pub status: String,
+    pub status: GeoAssociationStatus,
 }
 
 fn find_header(headers: &csv::StringRecord, candidates: &[&str]) -> Option<usize> {
@@ -260,6 +311,7 @@ pub fn load_track_from_path(path: &Path) -> Result<TrackDataset, String> {
 pub fn associate_droplets(
     measurements: &[DropletMeasurement],
     detection_timestamps_ms: Option<&[f64]>,
+    loop_indices: Option<&[Option<i64>]>,
     track: Option<&TrackDataset>,
     settings: &UnderwayLagSettings,
 ) -> Vec<DropletGeoAssociation> {
@@ -267,11 +319,15 @@ pub fn associate_droplets(
     measurements
         .iter()
         .map(|m| {
+            let loop_index = loop_indices
+                .and_then(|loops| loops.get(m.center_index).copied())
+                .flatten();
             let detect_time_ms = detection_timestamps_ms.and_then(|ts| ts.get(m.center_index).copied());
             let Some(detect_ms) = detect_time_ms else {
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: None,
                     tee_mix_time_ms: None,
                     intake_time_ms: None,
@@ -282,7 +338,7 @@ pub fn associate_droplets(
                     simulated: false,
                     preroll_used: false,
                     track_gap_s: None,
-                    status: "missing_detect_timestamp".into(),
+                    status: GeoAssociationStatus::MissingDetectTimestamp,
                 };
             };
             let tee_mix_ms = detect_ms - settings.tau2_tee_to_detector_s * 1000.0;
@@ -291,6 +347,7 @@ pub fn associate_droplets(
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -301,7 +358,7 @@ pub fn associate_droplets(
                     simulated: false,
                     preroll_used: false,
                     track_gap_s: None,
-                    status: "no_track".into(),
+                    status: GeoAssociationStatus::NoTrack,
                 };
             };
 
@@ -310,6 +367,7 @@ pub fn associate_droplets(
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -320,13 +378,14 @@ pub fn associate_droplets(
                     simulated: false,
                     preroll_used: false,
                     track_gap_s: None,
-                    status: "before_track_start".into(),
+                    status: GeoAssociationStatus::BeforeTrackStart,
                 };
             }
             if intake_ms > points[points.len() - 1].timestamp_ms + 1e-6 {
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -337,7 +396,7 @@ pub fn associate_droplets(
                     simulated: false,
                     preroll_used: false,
                     track_gap_s: None,
-                    status: "after_track_end".into(),
+                    status: GeoAssociationStatus::AfterTrackEnd,
                 };
             }
 
@@ -348,6 +407,7 @@ pub fn associate_droplets(
                     return DropletGeoAssociation {
                         measurement_number: m.number,
                         high_segment: m.high_segment,
+                        loop_index,
                         detect_time_ms: Some(detect_ms),
                         tee_mix_time_ms: Some(tee_mix_ms),
                         intake_time_ms: Some(intake_ms),
@@ -358,12 +418,13 @@ pub fn associate_droplets(
                         simulated: pt.simulated,
                         preroll_used: pt.preroll,
                         track_gap_s: Some(0.0),
-                        status: "gps_lost".into(),
+                        status: GeoAssociationStatus::GpsLost,
                     };
                 }
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -375,9 +436,9 @@ pub fn associate_droplets(
                     preroll_used: pt.preroll,
                     track_gap_s: Some(0.0),
                     status: if pt.simulated {
-                        "simulated".into()
+                        GeoAssociationStatus::Simulated
                     } else {
-                        "exact".into()
+                        GeoAssociationStatus::Exact
                     },
                 };
             }
@@ -390,6 +451,7 @@ pub fn associate_droplets(
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -400,13 +462,14 @@ pub fn associate_droplets(
                     simulated: left.simulated || right.simulated,
                     preroll_used: left.preroll || right.preroll,
                     track_gap_s: Some(gap_s),
-                    status: "gps_lost".into(),
+                    status: GeoAssociationStatus::GpsLost,
                 };
             }
             if gap_s > settings.max_track_gap_s {
                 return DropletGeoAssociation {
                     measurement_number: m.number,
                     high_segment: m.high_segment,
+                    loop_index,
                     detect_time_ms: Some(detect_ms),
                     tee_mix_time_ms: Some(tee_mix_ms),
                     intake_time_ms: Some(intake_ms),
@@ -417,7 +480,7 @@ pub fn associate_droplets(
                     simulated: left.simulated || right.simulated,
                     preroll_used: left.preroll || right.preroll,
                     track_gap_s: Some(gap_s),
-                    status: "track_gap_exceeded".into(),
+                    status: GeoAssociationStatus::TrackGapExceeded,
                 };
             }
 
@@ -439,6 +502,7 @@ pub fn associate_droplets(
             DropletGeoAssociation {
                 measurement_number: m.number,
                 high_segment: m.high_segment,
+                loop_index,
                 detect_time_ms: Some(detect_ms),
                 tee_mix_time_ms: Some(tee_mix_ms),
                 intake_time_ms: Some(intake_ms),
@@ -450,9 +514,9 @@ pub fn associate_droplets(
                 preroll_used,
                 track_gap_s: Some(gap_s),
                 status: if simulated {
-                    "simulated".into()
+                    GeoAssociationStatus::Simulated
                 } else {
-                    "interpolated".into()
+                    GeoAssociationStatus::Interpolated
                 },
             }
         })
@@ -537,29 +601,33 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
             dummy_measurement(5, 9, 4),
         ];
 
-        let assocs = associate_droplets(&measurements, Some(&timestamps), Some(&track), &settings);
-        assert_eq!(assocs[0].status, "track_gap_exceeded");
+        let loops = vec![Some(1), Some(2), Some(2), Some(3), Some(4)];
+        let assocs = associate_droplets(&measurements, Some(&timestamps), Some(&loops), Some(&track), &settings);
+        assert_eq!(assocs[0].status, GeoAssociationStatus::TrackGapExceeded);
+        assert_eq!(assocs[0].loop_index, Some(1));
         assert!(assocs[0].preroll_used);
 
-        assert_eq!(assocs[1].status, "interpolated");
+        assert_eq!(assocs[1].status, GeoAssociationStatus::Interpolated);
+        assert_eq!(assocs[1].loop_index, Some(2));
         assert!((assocs[1].wgs84_lat.unwrap() - 30.0015).abs() < 1e-9);
         assert!((assocs[1].wgs84_lng.unwrap() - 120.0015).abs() < 1e-9);
         assert_eq!(assocs[1].tee_mix_time_ms, Some(104_000.0));
         assert_eq!(assocs[1].intake_time_ms, Some(101_000.0));
 
-        assert_eq!(assocs[2].status, "gps_lost");
+        assert_eq!(assocs[2].status, GeoAssociationStatus::GpsLost);
         assert!(assocs[2].wgs84_lat.is_none());
 
-        assert_eq!(assocs[3].status, "track_gap_exceeded");
-        assert_eq!(assocs[4].status, "after_track_end");
+        assert_eq!(assocs[3].status, GeoAssociationStatus::TrackGapExceeded);
+        assert_eq!(assocs[4].status, GeoAssociationStatus::AfterTrackEnd);
 
         // With larger gap threshold, preroll point is interpolated cleanly
         let wide = UnderwayLagSettings {
             max_track_gap_s: 15.0,
             ..settings
         };
-        let wide_assocs = associate_droplets(&measurements[..1], Some(&timestamps), Some(&track), &wide);
-        assert_eq!(wide_assocs[0].status, "interpolated");
+        let wide_assocs = associate_droplets(&measurements[..1], Some(&timestamps), Some(&loops), Some(&track), &wide);
+        assert_eq!(wide_assocs[0].status, GeoAssociationStatus::Interpolated);
+        assert_eq!(wide_assocs[0].loop_index, Some(1));
         assert!(wide_assocs[0].preroll_used);
         assert!((wide_assocs[0].wgs84_lat.unwrap() - 30.0005).abs() < 1e-9);
     }

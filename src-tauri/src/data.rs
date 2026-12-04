@@ -43,7 +43,7 @@ struct TableInfo {
 // Stream CSV records and inspect Excel cells directly: no second table of owned strings.
 fn visit_table(
     path: &Path,
-    mut visit: impl FnMut(&dyn Fn(usize) -> Option<f64>, Option<&str>),
+    mut visit: impl FnMut(&[ColumnInfo], &dyn Fn(usize) -> Option<f64>, Option<&str>),
 ) -> Result<TableInfo, String> {
     let extension = path
         .extension()
@@ -75,6 +75,7 @@ fn visit_table(
                     .as_ref()
                     .map(|fields| groups.observe(fields, &row));
                 visit(
+                    &columns,
                     &|index| {
                         row.get(index)
                             .and_then(|value| value.trim().parse::<f64>().ok())
@@ -98,6 +99,7 @@ fn visit_table(
             let columns = columns(headers.iter().map(ToString::to_string));
             for row in rows {
                 visit(
+                    &columns,
                     &|index| {
                         row.get(index)
                             .and_then(|value| value.as_f64())
@@ -121,15 +123,22 @@ fn visit_table(
     })
 }
 
-fn resolve_archive_source(path: &Path) -> Result<(Option<NamedTempFile>, Option<TrackDataset>), String> {
+fn resolve_archive_source(
+    path: &Path,
+    load_track: bool,
+) -> Result<(Option<NamedTempFile>, Option<TrackDataset>, Option<String>), String> {
     let ext = path
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
     if ext != "zip" {
-        let track = find_sibling_track(path);
-        return Ok((None, track));
+        let (track, warning) = if load_track {
+            find_sibling_track(path)
+        } else {
+            (None, None)
+        };
+        return Ok((None, track, warning));
     }
     let file = File::open(path).map_err(|e| format!("无法打开 ZIP 归档：{e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("无法解析 ZIP 归档：{e}"))?;
@@ -161,43 +170,58 @@ fn resolve_archive_source(path: &Path) -> Result<(Option<NamedTempFile>, Option<
         let mut entry = archive.by_index(chosen_raw).map_err(|e| format!("读取 ZIP raw.csv 失败：{e}"))?;
         std::io::copy(&mut entry, &mut temp_raw).map_err(|e| format!("解压 ZIP raw.csv 失败：{e}"))?;
     }
-    let track = if let Some(idx) = track_index {
-        let entry = archive.by_index(idx).map_err(|e| format!("读取 ZIP track.csv 失败：{e}"))?;
-        let mut buf = Vec::new();
-        let mut reader = entry;
-        reader.read_to_end(&mut buf).map_err(|e| format!("解压 ZIP track.csv 失败：{e}"))?;
-        load_track_from_reader(std::io::Cursor::new(buf), "track.csv".into()).ok()
+    let (track, warning) = if load_track {
+        if let Some(idx) = track_index {
+            let entry = archive.by_index(idx).map_err(|e| format!("读取 ZIP track.csv 失败：{e}"))?;
+            let mut buf = Vec::new();
+            let mut reader = entry;
+            reader.read_to_end(&mut buf).map_err(|e| format!("解压 ZIP track.csv 失败：{e}"))?;
+            match load_track_from_reader(std::io::Cursor::new(buf), "track.csv".into()) {
+                Ok(parsed) => (Some(parsed), None),
+                Err(err) => (None, Some(format!("归档内 track.csv 解析失败：{err}"))),
+            }
+        } else {
+            (None, None)
+        }
     } else {
-        None
+        (None, None)
     };
-    Ok((Some(temp_raw), track))
+    Ok((Some(temp_raw), track, warning))
 }
 
-fn find_sibling_track(path: &Path) -> Option<TrackDataset> {
-    let dir = path.parent()?;
+fn find_sibling_track(path: &Path) -> (Option<TrackDataset>, Option<String>) {
+    let Some(dir) = path.parent() else {
+        return (None, None);
+    };
     let direct = dir.join("track.csv");
     if direct.is_file() {
-        return load_track_from_path(&direct).ok();
+        return match load_track_from_path(&direct) {
+            Ok(track) => (Some(track), None),
+            Err(err) => (None, Some(format!("同目录 track.csv 加载失败：{err}"))),
+        };
     }
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         let base = stem.strip_suffix("_raw").unwrap_or(stem);
         let paired = dir.join(format!("{base}_track.csv"));
         if paired.is_file() {
-            return load_track_from_path(&paired).ok();
+            return match load_track_from_path(&paired) {
+                Ok(track) => (Some(track), None),
+                Err(err) => (None, Some(format!("配对轨迹 {} 加载失败：{err}", paired.display()))),
+            };
         }
     }
-    None
+    (None, None)
 }
 
 pub fn inspect(path: &str) -> Result<FileInspection, String> {
     let original_path = Path::new(path);
-    let (temp_raw, _) = resolve_archive_source(original_path)?;
+    let (temp_raw, _, _) = resolve_archive_source(original_path, false)?;
     let path = temp_raw.as_ref().map(|f| f.path()).unwrap_or(original_path);
     let TableInfo {
         columns,
         count,
         samples,
-    } = visit_table(path, |_, _| {})?;
+    } = visit_table(path, |_, _, _| {})?;
     let suggested_signal_column = find_column(
         &columns,
         &[
@@ -257,22 +281,32 @@ pub fn load_with_track(
         return Err("时间列和信号列不能相同。".into());
     }
     let original_path = Path::new(&request.path);
-    let (temp_raw, track) = resolve_archive_source(original_path)?;
+    let (temp_raw, track, track_load_warning) = resolve_archive_source(original_path, true)?;
     let path = temp_raw.as_ref().map(|f| f.path()).unwrap_or(original_path);
     let mut signal = Vec::new();
     let mut time = request.time_column_index.map(|_| Vec::new());
-    let mut detect_ts_ms: Vec<Option<f64>> = Vec::new();
-    let mut detect_ts_cols: Option<(Option<usize>, Option<usize>)> = None;
+    let mut ts_cols: Option<(Option<usize>, Option<usize>, Option<usize>)> = None;
+    let mut extracted_ts = Vec::new();
+    let mut valid_ts_all = true;
+    let mut extracted_loops: Vec<Option<i64>> = Vec::new();
+    let mut any_loop = false;
     let mut dropped_rows = 0;
     let selected_key = request.sample_key.as_deref();
     let TableInfo {
         columns,
         mut samples,
         ..
-    } = visit_table(path, |cell, sample_key| {
+    } = visit_table(path, |cols, cell, sample_key| {
         if selected_key.is_some() && selected_key != sample_key {
             return;
         }
+        let (ts_ms_col, ts_sec_col, loop_col) = *ts_cols.get_or_insert_with(|| {
+            (
+                find_column(cols, &["received_at_ms"]),
+                find_column(cols, &["received_at"]),
+                find_column(cols, &["loop_index"]),
+            )
+        });
         let value = cell(request.data_column_index);
         let time_value = request.time_column_index.map(cell);
         if value.is_none() || time_value == Some(None) {
@@ -283,41 +317,33 @@ pub fn load_with_track(
         if let (Some(values), Some(Some(t))) = (&mut time, time_value) {
             values.push(t);
         }
-        let _ = &mut detect_ts_cols;
-        detect_ts_ms.push(None);
-    })?;
-    drop(detect_ts_ms);
-    let ts_ms_col = find_column(&columns, &["received_at_ms"]);
-    let ts_sec_col = find_column(&columns, &["received_at"]);
-    let detection_timestamps_ms = if ts_ms_col.is_some() || ts_sec_col.is_some() {
-        let mut extracted = Vec::with_capacity(signal.len());
-        let mut valid_all = true;
-        let _ = visit_table(path, |cell, sample_key| {
-            if selected_key.is_some() && selected_key != sample_key {
-                return;
-            }
-            let value = cell(request.data_column_index);
-            let time_value = request.time_column_index.map(cell);
-            if value.is_none() || time_value == Some(None) {
-                return;
-            }
+        if ts_ms_col.is_some() || ts_sec_col.is_some() {
             let ts = ts_ms_col
                 .and_then(cell)
                 .or_else(|| ts_sec_col.and_then(cell).map(|v| v * 1000.0));
             if let Some(t) = ts {
-                extracted.push(t);
+                extracted_ts.push(t);
             } else {
-                valid_all = false;
+                valid_ts_all = false;
             }
-        })?;
-        if valid_all && extracted.len() == signal.len() && !extracted.is_empty() {
-            Some(Arc::new(extracted))
-        } else {
-            None
         }
+        if let Some(col) = loop_col {
+            let loop_val = cell(col)
+                .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+                .map(|v| v as i64);
+            if loop_val.is_some() {
+                any_loop = true;
+            }
+            extracted_loops.push(loop_val);
+        }
+    })?;
+    let detection_timestamps_ms = if valid_ts_all && extracted_ts.len() == signal.len() && !extracted_ts.is_empty() {
+        Some(Arc::new(extracted_ts))
     } else {
         None
     };
+    let loop_indices = (any_loop && extracted_loops.len() == signal.len())
+        .then(|| Arc::new(extracted_loops));
     let sample = match selected_key {
         Some(key) => Some(
             samples
@@ -358,6 +384,8 @@ pub fn load_with_track(
             signal: Arc::new(signal),
             time: time.map(Arc::new),
             detection_timestamps_ms,
+            loop_indices,
+            track_load_warning,
             dropped_rows,
         },
         sample,
@@ -557,5 +585,33 @@ mod tests {
         .unwrap();
         assert_eq!(dataset.detection_timestamps_ms.as_deref(), Some(&vec![105000.0, 106000.0]));
         assert_eq!(track.expect("track paired").points.len(), 2);
+        assert!(dataset.track_load_warning.is_none());
+    }
+
+    #[test]
+    fn single_pass_extracts_loop_index_and_captures_broken_track_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let raw_path = dir.path().join("raw.csv");
+        let track_path = dir.path().join("track.csv");
+        std::fs::write(
+            &raw_path,
+            "frame_index,received_at_ms,loop_index,absorbance\n0,1000,1,0.1\n1,2000,2,0.5\n",
+        )
+        .unwrap();
+        std::fs::write(&track_path, "not_a_track_column\n123\n").unwrap();
+        let (dataset, _sample, track) = load_with_track(
+            &LoadDataRequest {
+                path: raw_path.to_string_lossy().into_owned(),
+                data_column_index: 3,
+                time_column_index: Some(0),
+                sample_key: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert!(track.is_none());
+        assert!(dataset.track_load_warning.as_deref().is_some_and(|w| w.contains("track.csv")));
+        assert!(dataset.has_underway_loops());
+        assert_eq!(dataset.loop_indices.as_deref(), Some(&vec![Some(1), Some(2)]));
     }
 }

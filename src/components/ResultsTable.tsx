@@ -102,7 +102,7 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
                 : droplet ? [
                     "测量 #", "高平台", "中心坐标", "高平台实测值", "左低平台 / 电平", "右低平台 / 电平",
                     "低平台基线", "校正信号 Δ", "基线方式", "规则评分", "质量标记",
-                    ...(hasUnderway ? ["推算进样时间 (ms)", "推算坐标 (WGS84)", "轨迹状态"] : []),
+                    ...(hasUnderway ? ["循环轮次", "推算进样时间 (ms)", "推算坐标 (WGS84)", "轨迹状态"] : []),
                   ]
                   : ["平台 #", "中心位置", "起始点", "结束点", "高度（精炼）", "长度", "平台标准差"]
               ).map(label => <th scope="col" key={label} title={label === "规则评分" ? SCORE_EXPLANATION : undefined}>{label}</th>)}
@@ -128,6 +128,7 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
                   <td>{formatReferenceMode(m.referenceMode)}</td><td>{m.confidence.toFixed(3)}</td>
                   <td className="quality-flags">{m.qualityFlags.length ? m.qualityFlags.map(formatQualityFlag).join("、") : "无标记"}</td>
                   {hasUnderway && <>
+                    <td>{assoc?.loopIndex ?? "—"}</td>
                     <td>{assoc?.intakeTimeMs != null ? Math.round(assoc.intakeTimeMs) : "—"}</td>
                     <td>{assoc?.wgs84Lat != null && assoc?.wgs84Lng != null ? `${assoc.wgs84Lat.toFixed(6)}, ${assoc.wgs84Lng.toFixed(6)}` : "—"}</td>
                     <td>{formatAssocStatus(assoc?.status)}</td>

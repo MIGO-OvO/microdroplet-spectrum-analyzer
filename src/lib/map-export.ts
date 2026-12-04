@@ -746,13 +746,47 @@ export async function renderScientificMapPng(options: ScientificExportOptions): 
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.beginPath();
-    ctx.arc(p.x, p.y, dotR, 0, 2 * Math.PI);
-    ctx.fillStyle = pt.excludedFromSurface ? "#7a8b95" : pt.simulated ? "#a7772c" : pt.color;
-    ctx.strokeStyle = "#ffffff";
-    ctx.lineWidth = 2.6 * s;
-    ctx.fill();
-    ctx.stroke();
+    if (pt.excludedFromSurface) {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, dotR, 0, 2 * Math.PI);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.fill();
+      ctx.setLineDash([3 * s, 2.2 * s]);
+      ctx.lineWidth = 2.2 * s;
+      ctx.strokeStyle = "#5d6e78";
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const c = dotR * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(p.x - c, p.y - c);
+      ctx.lineTo(p.x + c, p.y + c);
+      ctx.moveTo(p.x + c, p.y - c);
+      ctx.lineTo(p.x - c, p.y + c);
+      ctx.lineWidth = 1.8 * s;
+      ctx.strokeStyle = "#5d6e78";
+      ctx.stroke();
+    } else if (pt.simulated) {
+      const dr = dotR * 1.15;
+      ctx.beginPath();
+      ctx.moveTo(p.x, p.y - dr);
+      ctx.lineTo(p.x + dr, p.y);
+      ctx.lineTo(p.x, p.y + dr);
+      ctx.lineTo(p.x - dr, p.y);
+      ctx.closePath();
+      ctx.fillStyle = "#a7772c";
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2.6 * s;
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, dotR, 0, 2 * Math.PI);
+      ctx.fillStyle = pt.color;
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 2.6 * s;
+      ctx.fill();
+      ctx.stroke();
+    }
     ctx.restore();
   }
 
@@ -1089,15 +1123,27 @@ export async function renderScientificMapSvg(options: ScientificExportOptions): 
   const dotR = 8 * s;
   for (const pt of layers.points) {
     const p = viewport.project(pt.position);
-    const fill = pt.excludedFromSurface ? "#7a8b95" : pt.simulated ? "#a7772c" : pt.color;
     if (pt.snappedToBoundary) {
       parts.push(
         `<circle cx="${p.x.toFixed(2)}" cy="${p.y.toFixed(2)}" r="${(dotR + 4 * s).toFixed(2)}" fill="none" stroke="#147d9a" stroke-width="${(1.8 * s).toFixed(2)}" stroke-dasharray="${(4 * s).toFixed(1)} ${(3 * s).toFixed(1)}"/>`,
       );
     }
-    parts.push(
-      `<circle cx="${p.x.toFixed(2)}" cy="${p.y.toFixed(2)}" r="${dotR.toFixed(2)}" fill="${fill}" stroke="#ffffff" stroke-width="${(2.6 * s).toFixed(2)}"/>`,
-    );
+    if (pt.excludedFromSurface) {
+      const c = dotR * 0.55;
+      parts.push(
+        `<circle cx="${p.x.toFixed(2)}" cy="${p.y.toFixed(2)}" r="${dotR.toFixed(2)}" fill="rgba(255,255,255,0.92)" stroke="#5d6e78" stroke-width="${(2.2 * s).toFixed(2)}" stroke-dasharray="${(3 * s).toFixed(1)} ${(2.2 * s).toFixed(1)}"/>`,
+        `<path d="M${(p.x - c).toFixed(2)},${(p.y - c).toFixed(2)}L${(p.x + c).toFixed(2)},${(p.y + c).toFixed(2)}M${(p.x + c).toFixed(2)},${(p.y - c).toFixed(2)}L${(p.x - c).toFixed(2)},${(p.y + c).toFixed(2)}" fill="none" stroke="#5d6e78" stroke-width="${(1.8 * s).toFixed(2)}"/>`,
+      );
+    } else if (pt.simulated) {
+      const dr = dotR * 1.15;
+      parts.push(
+        `<polygon points="${p.x.toFixed(2)},${(p.y - dr).toFixed(2)} ${(p.x + dr).toFixed(2)},${p.y.toFixed(2)} ${p.x.toFixed(2)},${(p.y + dr).toFixed(2)} ${(p.x - dr).toFixed(2)},${p.y.toFixed(2)}" fill="#a7772c" stroke="#ffffff" stroke-width="${(2.6 * s).toFixed(2)}"/>`,
+      );
+    } else {
+      parts.push(
+        `<circle cx="${p.x.toFixed(2)}" cy="${p.y.toFixed(2)}" r="${dotR.toFixed(2)}" fill="${pt.color}" stroke="#ffffff" stroke-width="${(2.6 * s).toFixed(2)}"/>`,
+      );
+    }
   }
 
   // Concentration value labels

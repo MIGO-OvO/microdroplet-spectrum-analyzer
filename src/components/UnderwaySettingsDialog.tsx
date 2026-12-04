@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Clock3, Navigation, Trash2, Upload, X } from "lucide-react";
 
 import {
@@ -25,6 +25,9 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
+  const tau1Field = useRef<HTMLInputElement>(null);
+
+  useEffect(() => { tau1Field.current?.focus(); }, []);
 
   useEffect(() => {
     setTrack(trackSummary);
@@ -121,7 +124,6 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
           <span className="dialog-icon"><Clock3 size={20} aria-hidden="true" /></span>
           <div>
             <h2 id="underway-settings-title">走航延迟与轨迹关联</h2>
-            <p>延迟参数将持久化保存在本地配置文件中，按 1 个高平台 = 1 个采样点反算进样坐标。</p>
           </div>
           <button className="icon-button" type="button" aria-label="关闭走航设置" disabled={busy} onClick={onClose}>
             <X size={18} />
@@ -134,6 +136,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
               <label className="field-stack">
                 <span>第一段延迟 τ1（进样口 → 四通混合，秒）</span>
                 <input
+                  ref={tau1Field}
                   type="number"
                   min="0"
                   max="86400"
@@ -172,14 +175,14 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
               </output>
             </fieldset>
 
-            <div className="sample-source-strip" style={{ marginTop: 12 }}>
+            <div className="sample-source-strip dialog-track-strip">
               <Navigation size={16} aria-hidden="true" />
               <div className="sample-source-info">
-                <strong>{track ? track.fileName : "未加载 GNSS 轨迹 (track.csv)"}</strong>
+                <strong>{track ? track.fileName : "未加载 GNSS 轨迹"}</strong>
                 <span>
                   {track
                     ? `共 ${track.pointCount} 点（有效 ${track.validPointCount} 点）`
-                    : "打开任务 ZIP 会自动提取 track.csv，也可手动载入独立 track.csv。"}
+                    : "无外部轨迹"}
                 </span>
               </div>
               <button className="button secondary compact-button" type="button" disabled={busy} onClick={() => void handleLoadTrack()}>

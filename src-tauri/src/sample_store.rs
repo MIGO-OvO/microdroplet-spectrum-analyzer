@@ -242,7 +242,7 @@ pub fn build_underway_detail(
     corrected_signal: f64,
     concentration: Option<Concentration>,
     parameters: AnalysisRequest,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> SampleDetails {
     source.underway_plateau_number = Some(plateau_number);
     let mut meta = source.metadata.clone().unwrap_or_default();
@@ -250,14 +250,18 @@ pub fn build_underway_detail(
         meta.latitude = Some(lat);
         meta.longitude = Some(lng);
         meta.invalid_position = false;
+        if let Some(orig) = meta.outcome.as_deref()
+            && orig != "succeeded"
+        {
+            warnings.push(format!("原采集窗口状态：{orig}"));
+        }
+        meta.outcome = Some("succeeded".to_owned());
     } else {
         meta.latitude = None;
         meta.longitude = None;
         meta.invalid_position = true;
     }
-    if simulated {
-        meta.simulated = true;
-    }
+    meta.simulated = simulated;
     source.metadata = Some(meta);
     SampleDetails {
         name,
@@ -455,5 +459,53 @@ mod tests {
             .collect();
         assert!(lats.contains(&Some(30.001)));
         assert!(lats.contains(&Some(30.002)));
+    }
+
+    #[test]
+    fn build_underway_detail_normalizes_outcome_and_simulated_flag() {
+        let mut source = SampleSource {
+            path: "archive.zip".into(),
+            file_name: "archive.zip".into(),
+            signal_column: 1,
+            time_column: Some(0),
+            underway_plateau_number: None,
+            metadata: Some(SampleMetadata {
+                key: "k1".into(),
+                simulated: true,
+                outcome: Some("cancelled".into()),
+                ..SampleMetadata::default()
+            }),
+        };
+        let detail = build_underway_detail(
+            "run-#1".into(),
+            "COD".into(),
+            source.clone(),
+            1,
+            Some((30.1, 120.2)),
+            false,
+            0.33,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let meta = detail.source.metadata.unwrap();
+        assert!(!meta.simulated);
+        assert_eq!(meta.outcome.as_deref(), Some("succeeded"));
+        assert!(detail.warnings.iter().any(|w| w.contains("cancelled")));
+
+        source.metadata.as_mut().unwrap().outcome = Some("running".into());
+        let unlocated = build_underway_detail(
+            "run-#2".into(),
+            "COD".into(),
+            source,
+            2,
+            None,
+            true,
+            0.25,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        assert!(unlocated.source.metadata.unwrap().simulated);
     }
 }

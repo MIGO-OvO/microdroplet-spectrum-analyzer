@@ -485,7 +485,17 @@ pub struct Dataset {
     pub signal: Arc<Vec<f64>>,
     pub time: Option<Arc<Vec<f64>>>,
     pub detection_timestamps_ms: Option<Arc<Vec<f64>>>,
+    pub loop_indices: Option<Arc<Vec<Option<i64>>>>,
+    pub track_load_warning: Option<String>,
     pub dropped_rows: usize,
+}
+
+impl Dataset {
+    pub fn has_underway_loops(&self) -> bool {
+        self.loop_indices
+            .as_ref()
+            .is_some_and(|loops| loops.iter().any(Option::is_some))
+    }
 }
 
 #[derive(Debug, Clone)]

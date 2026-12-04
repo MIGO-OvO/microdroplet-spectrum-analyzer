@@ -59,6 +59,7 @@ import {
   type FileInspection,
   type SampleCoordinates,
   type SamplingRecord,
+  type TrackSummary,
 } from "./types";
 
 const LARGE_DATA_THRESHOLD = 1_000_000;
@@ -103,6 +104,7 @@ export default function App() {
   const [loadedFile, setLoadedFile] = useState<PendingFile | null>(null);
   const [saveSampleOpen, setSaveSampleOpen] = useState(false);
   const [underwayDialogOpen, setUnderwayDialogOpen] = useState(false);
+  const [standaloneTrack, setStandaloneTrack] = useState<TrackSummary | null>(null);
   const [coordinateDialogOpen, setCoordinateDialogOpen] = useState(false);
   const [coordinatesByWindow, setCoordinatesByWindow] = useState<SampleCoordinatesByWindow>({});
   const [mapSamples, setMapSamples] = useState<number[]>([]);
@@ -452,7 +454,7 @@ export default function App() {
   const handleReloadSample = async (record: SamplingRecord) => {
     const { source, parameters } = record;
     await reloadSource({ path: source.path, signalColumn: source.signalColumn,
-      timeColumn: source.timeColumn, sampleKey: source.metadata?.key }, source.fileName, parameters, record.manualCoordinates);
+      timeColumn: source.timeColumn, sampleKey: source.metadata?.key || undefined }, source.fileName, parameters, record.manualCoordinates);
   };
 
   const handleReuseHistoryParameters = (entry: HistoryEntry) => {
@@ -490,12 +492,6 @@ export default function App() {
 
 
         <div className="app-actions">
-          {desktopRuntime && (
-            <button className="button secondary" type="button" onClick={() => setUnderwayDialogOpen(true)} disabled={fileBusy}>
-              <Clock3 size={17} aria-hidden="true" />
-              走航延迟与轨迹
-            </button>
-          )}
           <button className="button secondary" type="button" onClick={handleChooseFile} disabled={fileBusy}>
             <FolderOpen size={17} aria-hidden="true" />
             加载数据
@@ -552,17 +548,24 @@ export default function App() {
       />
       {panel === "samples" && <SampleWorkspace desktop={desktopRuntime} selected={mapSamples} onSelect={setMapSamples}
         onReload={record => void handleReloadSample(record)} busy={fileBusy || analyzing} />}
-      {panel === "analysis" && desktopRuntime && summary && <div className="sample-source-strip">
+      {panel === "analysis" && desktopRuntime && <div className="sample-source-strip">
         <MapPin size={16} aria-hidden="true" />
         <div className="sample-source-info">
-          <strong>{summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置"}</strong>
-          <span>{positionLabel(summary.sample, manualCoordinates)}{summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}</span>
+          <strong>{summary ? (summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置") : "走航延迟与轨迹"}</strong>
+          <span>
+            {summary
+              ? `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${summary.trackSummary ? ` · 轨迹 ${summary.trackSummary.validPointCount}/${summary.trackSummary.pointCount} 点` : ""}`
+              : (standaloneTrack ? `已载入轨迹 ${standaloneTrack.fileName}（${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点）` : "未加载轨迹（支持直接载入 track.csv 或任务 ZIP）")}
+          </span>
         </div>
-        {loadedFile && (loadedFile.inspection.samples?.length ?? 0) > 1 && <button className="button secondary" type="button"
+        <button className="button secondary" type="button" onClick={() => setUnderwayDialogOpen(true)} disabled={fileBusy}>
+          <Clock3 size={16} aria-hidden="true" />走航延迟与轨迹
+        </button>
+        {summary && loadedFile && (loadedFile.inspection.samples?.length ?? 0) > 1 && <button className="button secondary" type="button"
           disabled={fileBusy || analyzing} onClick={() => setPendingFile({ ...loadedFile, initial: loadedOrigin })}>切换样本</button>}
-        <button className="button secondary" type="button" disabled={fileBusy} onClick={() => setCoordinateDialogOpen(true)}>设置坐标</button>
-        <button className="button secondary" type="button" onClick={() => setSaveSampleOpen(true)}
-          disabled={!result || dirty || analyzing || fileBusy}>保存采样数据</button>
+        {summary && <button className="button secondary" type="button" disabled={fileBusy} onClick={() => setCoordinateDialogOpen(true)}>设置坐标</button>}
+        {summary && <button className="button secondary" type="button" onClick={() => setSaveSampleOpen(true)}
+          disabled={!result || dirty || analyzing || fileBusy}>保存采样数据</button>}
       </div>}
       <main className="app-main" hidden={panel !== "analysis"}>
         <div className="workspace-grid">
@@ -641,9 +644,10 @@ export default function App() {
         }} />}
       {underwayDialogOpen && (
         <UnderwaySettingsDialog
-          trackSummary={result?.trackSummary ?? summary?.trackSummary ?? null}
+          trackSummary={result?.trackSummary ?? summary?.trackSummary ?? standaloneTrack}
           onClose={() => setUnderwayDialogOpen(false)}
           onUpdated={(nextTrack, nextResult, savedSettings) => {
+            setStandaloneTrack(nextTrack);
             setSummary((prev) => (prev ? { ...prev, trackSummary: nextTrack } : prev));
             if (nextResult) {
               setResult(nextResult);

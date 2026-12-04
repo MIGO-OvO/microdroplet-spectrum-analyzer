@@ -331,6 +331,8 @@ pub(crate) mod test_support {
             signal: Arc::new(signal),
             time: None,
             detection_timestamps_ms: None,
+            loop_indices: None,
+            track_load_warning: None,
             dropped_rows: 0,
         }
     }
@@ -345,6 +347,8 @@ pub(crate) mod test_support {
             signal: Arc::new(signal),
             time: Some(Arc::new(time)),
             detection_timestamps_ms: None,
+            loop_indices: None,
+            track_load_warning: None,
             dropped_rows: 0,
         }
     }

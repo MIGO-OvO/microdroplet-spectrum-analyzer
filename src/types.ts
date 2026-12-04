@@ -105,9 +105,21 @@ export interface TrackSummary {
   endMs?: number | null;
 }
 
+export type GeoAssociationStatus =
+  | "interpolated"
+  | "exact"
+  | "simulated"
+  | "gps_lost"
+  | "track_gap_exceeded"
+  | "before_track_start"
+  | "after_track_end"
+  | "missing_detect_timestamp"
+  | "no_track";
+
 export interface DropletGeoAssociation {
   measurementNumber: number;
   highSegment: number;
+  loopIndex?: number | null;
   detectTimeMs: number | null;
   teeMixTimeMs: number | null;
   intakeTimeMs: number | null;
@@ -118,7 +130,7 @@ export interface DropletGeoAssociation {
   simulated: boolean;
   prerollUsed: boolean;
   trackGapS: number | null;
-  status: string;
+  status: GeoAssociationStatus;
 }
 
 export interface DatasetSummary {
@@ -175,8 +187,9 @@ export interface SaveUnderwayCurve {
   slope: number;
   intercept: number;
   unit: string;
-  minResponse?: number | null;
-  maxResponse?: number | null;
+  minConcentration?: number | null;
+  maxConcentration?: number | null;
+  baseNotices?: string[];
 }
 
 export interface SaveUnderwaySamplesRequest {

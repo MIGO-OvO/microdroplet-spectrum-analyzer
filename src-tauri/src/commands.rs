@@ -51,12 +51,18 @@ fn refresh_underway_on_result(
 ) {
     result.underway_settings = Some(settings.clone());
     result.track_summary = track.map(TrackDataset::summary);
+    if let Some(warning) = &dataset.track_load_warning
+        && !result.warnings.contains(warning)
+    {
+        result.warnings.push(warning.clone());
+    }
     if !result.droplet_measurements.is_empty()
-        && (dataset.detection_timestamps_ms.is_some() || track.is_some())
+        && (track.is_some() || dataset.has_underway_loops())
     {
         result.underway_associations = associate_droplets(
             &result.droplet_measurements,
             dataset.detection_timestamps_ms.as_deref().map(Vec::as_slice),
+            dataset.loop_indices.as_deref().map(Vec::as_slice),
             track,
             settings,
         );
@@ -110,9 +116,7 @@ pub async fn load_data_file(
     if session.next_revision != revision {
         return Err("已选择其他数据，请重新载入。".into());
     }
-    if let Some(track) = loaded_track {
-        session.track = Some(Arc::new(track));
-    }
+    session.track = loaded_track.map(Arc::new);
     let track_summary = session.track.as_deref().map(TrackDataset::summary);
     let summary = data::summary(&dataset, source.metadata.clone(), track_summary);
     session.dataset = Some(dataset);
@@ -212,9 +216,53 @@ pub struct SaveUnderwayCurve {
     pub intercept: f64,
     pub unit: String,
     #[serde(default)]
-    pub min_response: Option<f64>,
+    pub min_concentration: Option<f64>,
     #[serde(default)]
-    pub max_response: Option<f64>,
+    pub max_concentration: Option<f64>,
+    #[serde(default)]
+    pub base_notices: Vec<String>,
+}
+
+fn compute_underway_concentration(
+    corrected_signal: f64,
+    curve: &SaveUnderwayCurve,
+) -> Result<Concentration, String> {
+    if !curve.slope.is_finite() || curve.slope == 0.0 || !curve.intercept.is_finite() {
+        return Err("所选工作曲线斜率无效或为零，无法反算浓度。".into());
+    }
+    let unit = curve.unit.trim().to_owned();
+    if unit.is_empty() {
+        return Err("请填写浓度单位。".into());
+    }
+    let value = (corrected_signal - curve.intercept) / curve.slope;
+    if !value.is_finite() {
+        return Err("反算浓度数值溢出。".into());
+    }
+    let mut notices = curve.base_notices.clone();
+    if let Some((min_c, max_c)) = curve.min_concentration.zip(curve.max_concentration)
+        && min_c.is_finite()
+        && max_c.is_finite()
+    {
+        let (low, high) = if min_c <= max_c { (min_c, max_c) } else { (max_c, min_c) };
+        if (value < low || value > high) && !notices.iter().any(|n| n == "超出标定范围") {
+            notices.push("超出标定范围".to_owned());
+        }
+    }
+    if value < 0.0 && !notices.iter().any(|n| n == "负浓度") {
+        notices.push("负浓度".to_owned());
+    }
+    Ok(Concentration {
+        value,
+        unit,
+        curve: Some(CurveSnapshot {
+            id: curve.id.clone(),
+            name: curve.name.clone(),
+            updated_at: curve.updated_at.clone(),
+            slope: curve.slope,
+            intercept: curve.intercept,
+        }),
+        notices,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -348,37 +396,19 @@ pub async fn save_underway_samples(
                 continue;
             }
             let simulated = assoc.is_some_and(|item| item.simulated);
-            let concentration = request.curve.as_ref().map(|curve| {
-                let value = curve.slope * m.corrected_signal + curve.intercept;
-                let mut notices = Vec::new();
-                if curve
-                    .min_response
-                    .zip(curve.max_response)
-                    .is_some_and(|(min_r, max_r)| m.corrected_signal < min_r || m.corrected_signal > max_r)
-                {
-                    notices.push("超出标定范围".to_owned());
-                }
-                if value < 0.0 {
-                    notices.push("负浓度".to_owned());
-                }
-                Concentration {
-                    value,
-                    unit: curve.unit.trim().to_owned(),
-                    curve: Some(CurveSnapshot {
-                        id: curve.id.clone(),
-                        name: curve.name.clone(),
-                        updated_at: curve.updated_at.clone(),
-                        slope: curve.slope,
-                        intercept: curve.intercept,
-                    }),
-                    notices,
-                }
-            });
+            let concentration = request
+                .curve
+                .as_ref()
+                .map(|curve| compute_underway_concentration(m.corrected_signal, curve))
+                .transpose()?;
             let mut warnings = result.warnings.clone();
             if let Some(a) = assoc {
                 warnings.push(format!(
                     "高平台 #{} (H{}) 推算进样时间={:?}ms 状态={}",
-                    m.number, m.high_segment, a.intake_time_ms, a.status
+                    m.number,
+                    m.high_segment,
+                    a.intake_time_ms,
+                    a.status.zh_label()
                 ));
             }
             let point_name = format!("{prefix}-#{}", m.number);
@@ -628,5 +658,36 @@ mod tests {
             save_map_export_bytes(dir.path().join("bad.jpg").to_str().unwrap(), b"123").is_err()
         );
         assert!(save_map_export_bytes(chinese.to_str().unwrap(), b"not-png").is_err());
+    }
+
+    #[test]
+    fn underway_calibration_inverts_response_and_checks_bounds() {
+        // y = 2.5 * x + 0.1  => at y = 5.1, concentration = (5.1 - 0.1) / 2.5 = 2.0
+        let curve = SaveUnderwayCurve {
+            id: "c1".into(),
+            name: "test".into(),
+            updated_at: "2026-12-04T00:00:00Z".into(),
+            slope: 2.5,
+            intercept: 0.1,
+            unit: "mg/L".into(),
+            min_concentration: Some(0.5),
+            max_concentration: Some(3.0),
+            base_notices: vec!["快速参考".into()],
+        };
+        let in_range = compute_underway_concentration(5.1, &curve).unwrap();
+        assert!((in_range.value - 2.0).abs() < 1e-12);
+        assert_eq!(in_range.unit, "mg/L");
+        assert_eq!(in_range.notices, vec!["快速参考".to_owned()]);
+
+        let out_range = compute_underway_concentration(10.1, &curve).unwrap();
+        assert!((out_range.value - 4.0).abs() < 1e-12);
+        assert!(out_range.notices.contains(&"超出标定范围".to_owned()));
+
+        let negative = compute_underway_concentration(-0.15, &curve).unwrap();
+        assert!(negative.value < 0.0);
+        assert!(negative.notices.contains(&"负浓度".to_owned()));
+
+        let zero_slope = SaveUnderwayCurve { slope: 0.0, ..curve };
+        assert!(compute_underway_concentration(1.0, &zero_slope).is_err());
     }
 }

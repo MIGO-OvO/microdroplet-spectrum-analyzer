@@ -16,6 +16,40 @@ interface Props {
   onSaved: (record: SamplingRecord | SamplingRecord[]) => void;
 }
 
+export function buildUnderwayCurvePayload(
+  curve: CalibrationCurve,
+  result: AnalysisResponse,
+  concentrationUnit: string,
+): { concentration: SaveSampleRequest["concentration"]; underwayCurve: SaveUnderwayCurve } {
+  const response = analysisResponse(result);
+  if (response === null) throw new Error("当前分析没有可用于工作曲线的响应值。");
+  const fit = fitCalibration(curve);
+  const reading = calculateConcentration(fit, response);
+  const baseNotices = [...sampleLookup(curve, response, result.mode).notices];
+  const notices = [...baseNotices];
+  if (reading.extrapolated) notices.push("超出标定范围");
+  if (reading.value < 0) notices.push("负浓度");
+  return {
+    concentration: {
+      value: reading.value,
+      unit: concentrationUnit,
+      notices,
+      curve: { id: curve.id, name: curve.name, updatedAt: curve.updatedAt, slope: fit.slope, intercept: fit.intercept },
+    },
+    underwayCurve: {
+      id: curve.id,
+      name: curve.name,
+      updatedAt: curve.updatedAt,
+      slope: fit.slope,
+      intercept: fit.intercept,
+      unit: concentrationUnit,
+      minConcentration: fit.min,
+      maxConcentration: fit.max,
+      baseNotices,
+    },
+  };
+}
+
 export function SaveSampleDialog({ summary, result, manualCoordinates, curves, onClose, onSaved }: Props) {
   const sample = summary.sample;
   const underwayAssociations = result.underwayAssociations ?? [];
@@ -45,28 +79,9 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
   const concentrationUnit = curveUnit || unit.trim();
   if (curve) {
     try {
-      const response = analysisResponse(result);
-      if (response === null) throw new Error("当前分析没有可用于工作曲线的响应值。");
-      const fit = fitCalibration(curve);
-      const reading = calculateConcentration(fit, response);
-      const notices = [...sampleLookup(curve, response, result.mode).notices];
-      if (reading.extrapolated) notices.push("超出标定范围");
-      if (reading.value < 0) notices.push("负浓度");
-      concentration = {
-        value: reading.value, unit: concentrationUnit, notices,
-        curve: { id: curve.id, name: curve.name, updatedAt: curve.updatedAt, slope: fit.slope, intercept: fit.intercept },
-      };
-      const responses = curve.points.map((pt) => pt.response);
-      underwayCurve = {
-        id: curve.id,
-        name: curve.name,
-        updatedAt: curve.updatedAt,
-        slope: fit.slope,
-        intercept: fit.intercept,
-        unit: concentrationUnit,
-        minResponse: responses.length ? Math.min(...responses) : null,
-        maxResponse: responses.length ? Math.max(...responses) : null,
-      };
+      const built = buildUnderwayCurvePayload(curve, result, concentrationUnit);
+      concentration = built.concentration;
+      underwayCurve = built.underwayCurve;
     } catch (cause) { concentrationError = errorMessage(cause); }
   } else if (!batchUnderway && source === "manual" && manualValue.trim()) {
     const value = Number(manualValue);
@@ -75,7 +90,7 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
   }
 
   const canSave = batchUnderway
-    ? !!name.trim() && (!curve || !!underwayCurve) && (locatedAssociations.length > 0 || includeUnlocated)
+    ? !!name.trim() && (!source || (!!underwayCurve && !!concentrationUnit && !concentrationError)) && (locatedAssociations.length > 0 || includeUnlocated)
     : !!name.trim() && (!source || (!!concentration && !!concentrationUnit));
   const save = async () => {
     if (!canSave || saving) return;
@@ -91,6 +106,10 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
           curve: underwayCurve,
           includeUnlocated,
         });
+        if (records.length === 0 && !replaceExisting) {
+          setReplaceExisting(true);
+          return;
+        }
         onSaved(records);
         return;
       }
@@ -115,7 +134,11 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
             {canBatchUnderway && (
               <label className="field-stack">
                 <span>保存模式</span>
-                <select value={batchUnderway ? "underway" : "single"} onChange={event => setBatchUnderway(event.target.value === "underway")}>
+                <select value={batchUnderway ? "underway" : "single"} onChange={event => {
+                  const nextUnderway = event.target.value === "underway";
+                  setBatchUnderway(nextUnderway);
+                  if (nextUnderway && source === "manual") setSource("");
+                }}>
                   <option value="underway">按走航高平台逐点保存（1 个高平台 = 1 个采样点，共 {result.dropletMeasurements.length} 点）</option>
                   <option value="single">仅保存为单个汇总样本点</option>
                 </select>
@@ -131,13 +154,13 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
               </select>
             </label>
             {batchUnderway && (
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <label className="checkbox-row">
                 <input type="checkbox" checked={includeUnlocated} onChange={event => setIncludeUnlocated(event.target.checked)} />
                 包含未匹配坐标的高平台点位
               </label>
             )}
             {batchUnderway && (
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13 }}>
+              <label className="checkbox-row">
                 <input type="checkbox" checked={replaceExisting} onChange={event => setReplaceExisting(event.target.checked)} />
                 若采样库中已存在同序号点位则覆盖更新
               </label>
