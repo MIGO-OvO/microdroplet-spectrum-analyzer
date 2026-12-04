@@ -39,7 +39,11 @@ export function samplePosition(record: SamplingRecord) {
 export function surfaceEligible(record: SamplingRecord) {
   const sample = record.source.metadata;
   const concentration = record.concentration;
+  const isUnderwayPlateau = record.source.underwayPlateauNumber != null;
+  const outcomeOk = !sample?.outcome
+    || ["unknown", "succeeded"].includes(sample.outcome)
+    || (isUnderwayPlateau && sample.outcome !== "failed");
   return !!samplePosition(record) && !sample?.simulated
-    && (!sample?.outcome || ["unknown", "succeeded"].includes(sample.outcome))
+    && outcomeOk
     && concentration != null && concentration.value >= 0 && concentration.notices.length === 0;
 }

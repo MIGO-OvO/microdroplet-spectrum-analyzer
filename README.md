@@ -193,6 +193,8 @@ The prior Python application is preserved in Git history.
 Chart exports omit the in-figure title, name both axes after the columns chosen at import, and use a compact
 legend with larger ticks on a 12 × 7 in canvas. PNG files declare 300 dpi; SVG declares the same physical size.
 Vertical framing follows the signal, so wide amplitude windows no longer squash it.
+- **Sampling Map & Scientific Export:** Draw/edit water-domain polygons (with 8 m shoreline snapping), solve steady-state advection–diffusion PDE concentration surfaces with cross-bank isolation, and export **400 / 600 PPI** PNG (with `pHYs` DPI metadata) and vector SVG maps with north arrow, metric scale bar, and shape-encoded markers.
+- **Underway Fluid-Lag Traceability:** Open mission `.zip` archives (auto-extracting `raw.csv` + `track.csv`) or standalone `track.csv`, configure persistent `τ1` / `τ2` lag settings, linear-interpolate intake WGS-84 coordinates per high plateau (preserving `loop_index`), and batch-save calibrated plateau concentrations to the local sampling store.
 See [release notes](docs/release-v0.1.5.md).
 
 ### v0.1.4

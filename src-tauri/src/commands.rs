@@ -1,5 +1,6 @@
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use tauri::{AppHandle, State};
 
 use crate::analyzer;
@@ -10,7 +11,14 @@ use crate::models::{
     FileInspection, FullAnalysisResult, InspectFileRequest, LoadDataRequest, ParameterSuggestion,
     PreprocessCache, SuggestionRequest,
 };
-use crate::sample_store::{self, SampleDetails, SampleSource, SamplingRecord, SaveSampleRequest};
+use crate::sample_store::{
+    self, Concentration, CurveSnapshot, SampleDetails, SampleSource, SamplingRecord,
+    SaveSampleRequest,
+};
+use crate::underway::{
+    TrackDataset, TrackSummary, UnderwayLagSettings, associate_droplets, load_settings_from_path,
+    load_track_from_path, save_settings_to_path, settings_path,
+};
 
 #[derive(Default)]
 struct SessionState {
@@ -18,6 +26,7 @@ struct SessionState {
     analysis_generation: u64,
     dataset: Option<Dataset>,
     sample_source: Option<SampleSource>,
+    track: Option<Arc<TrackDataset>>,
     preprocess_cache: Option<PreprocessCache>,
     last_result: Option<FullAnalysisResult>,
 }
@@ -25,6 +34,41 @@ struct SessionState {
 #[derive(Default)]
 pub struct AppState {
     session: Mutex<SessionState>,
+}
+
+fn load_app_underway_settings(app: &AppHandle) -> UnderwayLagSettings {
+    settings_path(app)
+        .ok()
+        .and_then(|path| load_settings_from_path(&path).ok())
+        .unwrap_or_default()
+}
+
+fn refresh_underway_on_result(
+    result: &mut FullAnalysisResult,
+    dataset: &Dataset,
+    track: Option<&TrackDataset>,
+    settings: &UnderwayLagSettings,
+) {
+    result.underway_settings = Some(settings.clone());
+    result.track_summary = track.map(TrackDataset::summary);
+    if let Some(warning) = &dataset.track_load_warning
+        && !result.warnings.contains(warning)
+    {
+        result.warnings.push(warning.clone());
+    }
+    if !result.droplet_measurements.is_empty()
+        && (track.is_some() || dataset.has_underway_loops())
+    {
+        result.underway_associations = associate_droplets(
+            &result.droplet_measurements,
+            dataset.detection_timestamps_ms.as_deref().map(Vec::as_slice),
+            dataset.loop_indices.as_deref().map(Vec::as_slice),
+            track,
+            settings,
+        );
+    } else {
+        result.underway_associations.clear();
+    }
 }
 
 fn join_error(error: impl std::fmt::Display) -> String {
@@ -51,20 +95,20 @@ pub async fn load_data_file(
         session.next_revision = session.next_revision.wrapping_add(1).max(1);
         session.next_revision
     };
-    let (dataset, source) = tauri::async_runtime::spawn_blocking(move || {
-        let (dataset, metadata) = data::load(&request, revision)?;
+    let (dataset, source, loaded_track) = tauri::async_runtime::spawn_blocking(move || {
+        let (dataset, metadata, track) = data::load_with_track(&request, revision)?;
         let source = SampleSource {
             path: request.path,
             file_name: dataset.file_name.clone(),
             signal_column: request.data_column_index,
             time_column: request.time_column_index,
+            underway_plateau_number: None,
             metadata,
         };
-        Ok::<_, String>((dataset, source))
+        Ok::<_, String>((dataset, source, track))
     })
     .await
     .map_err(join_error)??;
-    let summary = data::summary(&dataset, source.metadata.clone());
     let mut session = state
         .session
         .lock()
@@ -72,6 +116,9 @@ pub async fn load_data_file(
     if session.next_revision != revision {
         return Err("已选择其他数据，请重新载入。".into());
     }
+    session.track = loaded_track.map(Arc::new);
+    let track_summary = session.track.as_deref().map(TrackDataset::summary);
+    let summary = data::summary(&dataset, source.metadata.clone(), track_summary);
     session.dataset = Some(dataset);
     session.sample_source = Some(source);
     session.preprocess_cache = None;
@@ -107,10 +154,11 @@ pub async fn save_sample(
 
 #[tauri::command]
 pub async fn analyze_signal(
+    app: AppHandle,
     state: State<'_, AppState>,
     request: AnalysisRequest,
 ) -> Result<AnalysisResponse, String> {
-    let (dataset, cache, generation) = {
+    let (dataset, cache, generation, track) = {
         let mut session = state
             .session
             .lock()
@@ -123,12 +171,16 @@ pub async fn analyze_signal(
                 .ok_or_else(|| "请先加载数据文件。".to_owned())?,
             session.preprocess_cache.clone(),
             session.analysis_generation,
+            session.track.clone(),
         )
     };
+    let settings = load_app_underway_settings(&app);
     let revision = dataset.revision;
     analyzer::validate_request(&dataset, &request)?;
     let (mut result, updated_cache) = tauri::async_runtime::spawn_blocking(move || {
-        analyzer::analyze_dataset(&dataset, &request, cache.as_ref())
+        let (mut res, cache_out) = analyzer::analyze_dataset(&dataset, &request, cache.as_ref());
+        refresh_underway_on_result(&mut res, &dataset, track.as_deref(), &settings);
+        (res, cache_out)
     })
     .await
     .map_err(join_error)?;
@@ -146,6 +198,239 @@ pub async fn analyze_signal(
     session.preprocess_cache = Some(updated_cache);
     session.last_result = Some(result);
     Ok(response)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LoadTrackRequest {
+    pub path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveUnderwayCurve {
+    pub id: String,
+    pub name: String,
+    pub updated_at: String,
+    pub slope: f64,
+    pub intercept: f64,
+    pub unit: String,
+    #[serde(default)]
+    pub min_concentration: Option<f64>,
+    #[serde(default)]
+    pub max_concentration: Option<f64>,
+    #[serde(default)]
+    pub base_notices: Vec<String>,
+}
+
+fn compute_underway_concentration(
+    corrected_signal: f64,
+    curve: &SaveUnderwayCurve,
+) -> Result<Concentration, String> {
+    if !curve.slope.is_finite() || curve.slope == 0.0 || !curve.intercept.is_finite() {
+        return Err("所选工作曲线斜率无效或为零，无法反算浓度。".into());
+    }
+    let unit = curve.unit.trim().to_owned();
+    if unit.is_empty() {
+        return Err("请填写浓度单位。".into());
+    }
+    let value = (corrected_signal - curve.intercept) / curve.slope;
+    if !value.is_finite() {
+        return Err("反算浓度数值溢出。".into());
+    }
+    let mut notices = curve.base_notices.clone();
+    if let Some((min_c, max_c)) = curve.min_concentration.zip(curve.max_concentration)
+        && min_c.is_finite()
+        && max_c.is_finite()
+    {
+        let (low, high) = if min_c <= max_c { (min_c, max_c) } else { (max_c, min_c) };
+        if (value < low || value > high) && !notices.iter().any(|n| n == "超出标定范围") {
+            notices.push("超出标定范围".to_owned());
+        }
+    }
+    if value < 0.0 && !notices.iter().any(|n| n == "负浓度") {
+        notices.push("负浓度".to_owned());
+    }
+    Ok(Concentration {
+        value,
+        unit,
+        curve: Some(CurveSnapshot {
+            id: curve.id.clone(),
+            name: curve.name.clone(),
+            updated_at: curve.updated_at.clone(),
+            slope: curve.slope,
+            intercept: curve.intercept,
+        }),
+        notices,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveUnderwaySamplesRequest {
+    pub result_id: u64,
+    #[serde(default)]
+    pub replace_existing: bool,
+    pub name_prefix: String,
+    pub analyte: String,
+    #[serde(default)]
+    pub curve: Option<SaveUnderwayCurve>,
+    #[serde(default)]
+    pub include_unlocated: bool,
+}
+
+#[tauri::command]
+pub async fn get_underway_settings(app: AppHandle) -> Result<UnderwayLagSettings, String> {
+    let path = settings_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || load_settings_from_path(&path))
+        .await
+        .map_err(join_error)?
+}
+
+#[tauri::command]
+pub async fn save_underway_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    settings: UnderwayLagSettings,
+) -> Result<Option<AnalysisResponse>, String> {
+    let path = settings_path(&app)?;
+    let saved = tauri::async_runtime::spawn_blocking(move || save_settings_to_path(&path, &settings))
+        .await
+        .map_err(join_error)??;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "数据会话不可用。".to_owned())?;
+    let dataset = session.dataset.clone();
+    let track = session.track.clone();
+    let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) else {
+        return Ok(None);
+    };
+    refresh_underway_on_result(result, &dataset, track.as_deref(), &saved);
+    Ok(Some(analyzer::response_from_result(result)))
+}
+
+#[tauri::command]
+pub async fn load_track_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: LoadTrackRequest,
+) -> Result<(TrackSummary, Option<AnalysisResponse>), String> {
+    let track = tauri::async_runtime::spawn_blocking(move || {
+        load_track_from_path(std::path::Path::new(&request.path))
+    })
+    .await
+    .map_err(join_error)??;
+    let track = Arc::new(track);
+    let track_summary = track.summary();
+    let settings = load_app_underway_settings(&app);
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "数据会话不可用。".to_owned())?;
+    session.track = Some(Arc::clone(&track));
+    let response = if let (Some(dataset), Some(result)) =
+        (session.dataset.clone(), session.last_result.as_mut())
+    {
+        refresh_underway_on_result(result, &dataset, Some(&track), &settings);
+        Some(analyzer::response_from_result(result))
+    } else {
+        None
+    };
+    Ok((track_summary, response))
+}
+
+#[tauri::command]
+pub async fn clear_track_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<AnalysisResponse>, String> {
+    let settings = load_app_underway_settings(&app);
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "数据会话不可用。".to_owned())?;
+    session.track = None;
+    let response = if let (Some(dataset), Some(result)) =
+        (session.dataset.clone(), session.last_result.as_mut())
+    {
+        refresh_underway_on_result(result, &dataset, None, &settings);
+        Some(analyzer::response_from_result(result))
+    } else {
+        None
+    };
+    Ok(response)
+}
+
+#[tauri::command]
+pub async fn save_underway_samples(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: SaveUnderwaySamplesRequest,
+) -> Result<Vec<SamplingRecord>, String> {
+    let prefix = request.name_prefix.trim().to_owned();
+    if prefix.is_empty() {
+        return Err("请输入走航点位名称前缀。".into());
+    }
+    let batch = {
+        let session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话不可用。".to_owned())?;
+        let result = session
+            .last_result
+            .as_ref()
+            .filter(|res| {
+                res.result_id == request.result_id && res.result_id == session.analysis_generation
+            })
+            .ok_or("分析结果已更新，请使用当前结果保存走航点位。".to_owned())?;
+        let source = session.sample_source.clone().ok_or("当前没有采样文件。")?;
+        let mut details_list = Vec::new();
+        for m in &result.droplet_measurements {
+            let assoc = result
+                .underway_associations
+                .iter()
+                .find(|item| item.measurement_number == m.number);
+            let coords = assoc.and_then(|item| item.wgs84_lat.zip(item.wgs84_lng));
+            if coords.is_none() && !request.include_unlocated {
+                continue;
+            }
+            let simulated = assoc.is_some_and(|item| item.simulated);
+            let concentration = request
+                .curve
+                .as_ref()
+                .map(|curve| compute_underway_concentration(m.corrected_signal, curve))
+                .transpose()?;
+            let mut warnings = result.warnings.clone();
+            if let Some(a) = assoc {
+                warnings.push(format!(
+                    "高平台 #{} (H{}) 推算进样时间={:?}ms 状态={}",
+                    m.number,
+                    m.high_segment,
+                    a.intake_time_ms,
+                    a.status.zh_label()
+                ));
+            }
+            let point_name = format!("{prefix}-#{}", m.number);
+            details_list.push(sample_store::build_underway_detail(
+                point_name,
+                request.analyte.trim().to_owned(),
+                source.clone(),
+                m.number,
+                coords,
+                simulated,
+                m.corrected_signal,
+                concentration,
+                result.request.clone(),
+                warnings,
+            ));
+        }
+        details_list
+    };
+    if batch.is_empty() {
+        return Err("没有可保存到地图的走航高平台点位（请检查轨迹匹配状态）。".into());
+    }
+    sample_store::save_batch(app, batch, request.replace_existing).await
 }
 
 #[tauri::command]
@@ -373,5 +658,36 @@ mod tests {
             save_map_export_bytes(dir.path().join("bad.jpg").to_str().unwrap(), b"123").is_err()
         );
         assert!(save_map_export_bytes(chinese.to_str().unwrap(), b"not-png").is_err());
+    }
+
+    #[test]
+    fn underway_calibration_inverts_response_and_checks_bounds() {
+        // y = 2.5 * x + 0.1  => at y = 5.1, concentration = (5.1 - 0.1) / 2.5 = 2.0
+        let curve = SaveUnderwayCurve {
+            id: "c1".into(),
+            name: "test".into(),
+            updated_at: "2026-12-04T00:00:00Z".into(),
+            slope: 2.5,
+            intercept: 0.1,
+            unit: "mg/L".into(),
+            min_concentration: Some(0.5),
+            max_concentration: Some(3.0),
+            base_notices: vec!["快速参考".into()],
+        };
+        let in_range = compute_underway_concentration(5.1, &curve).unwrap();
+        assert!((in_range.value - 2.0).abs() < 1e-12);
+        assert_eq!(in_range.unit, "mg/L");
+        assert_eq!(in_range.notices, vec!["快速参考".to_owned()]);
+
+        let out_range = compute_underway_concentration(10.1, &curve).unwrap();
+        assert!((out_range.value - 4.0).abs() < 1e-12);
+        assert!(out_range.notices.contains(&"超出标定范围".to_owned()));
+
+        let negative = compute_underway_concentration(-0.15, &curve).unwrap();
+        assert!(negative.value < 0.0);
+        assert!(negative.notices.contains(&"负浓度".to_owned()));
+
+        let zero_slope = SaveUnderwayCurve { slope: 0.0, ..curve };
+        assert!(compute_underway_concentration(1.0, &zero_slope).is_err());
     }
 }

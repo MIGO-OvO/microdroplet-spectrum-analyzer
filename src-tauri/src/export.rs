@@ -153,10 +153,12 @@ fn set_widths(worksheet: &mut rust_xlsxwriter::Worksheet, widths: &[f64]) -> Res
 fn export_droplet_results(
     workbook: &mut Workbook,
     measurements: &[DropletMeasurement],
+    associations: &[crate::underway::DropletGeoAssociation],
 ) -> Result<(), String> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name("Droplet Results").map_err(excel_error)?;
-    let headers = [
+    let has_underway = !associations.is_empty();
+    let mut headers = vec![
         "液滴 #",
         "中心位置",
         "高平台实测值",
@@ -171,6 +173,18 @@ fn export_droplet_results(
         "左低平台 ID",
         "右低平台 ID",
     ];
+    if has_underway {
+        headers.extend_from_slice(&[
+            "循环轮次",
+            "检测时间 (ms)",
+            "四通混合时间 (ms)",
+            "推算进样时间 (ms)",
+            "总延迟 τ1+τ2 (s)",
+            "推算纬度 (WGS84)",
+            "推算经度 (WGS84)",
+            "轨迹匹配状态",
+        ]);
+    }
     write_headers(worksheet, &headers)?;
     for (row, measurement) in measurements.iter().enumerate() {
         let row = row as u32 + 1;
@@ -215,13 +229,33 @@ fn export_droplet_results(
                 )
                 .map_err(excel_error)?;
         }
+        if has_underway {
+            let assoc = associations
+                .iter()
+                .find(|item| item.measurement_number == measurement.number);
+            write_optional(worksheet, row, 13, assoc.and_then(|a| a.loop_index).map(|v| v as f64))?;
+            write_optional(worksheet, row, 14, assoc.and_then(|a| a.detect_time_ms))?;
+            write_optional(worksheet, row, 15, assoc.and_then(|a| a.tee_mix_time_ms))?;
+            write_optional(worksheet, row, 16, assoc.and_then(|a| a.intake_time_ms))?;
+            write_optional(worksheet, row, 17, assoc.map(|a| a.total_lag_s))?;
+            write_optional(worksheet, row, 18, assoc.and_then(|a| a.wgs84_lat))?;
+            write_optional(worksheet, row, 19, assoc.and_then(|a| a.wgs84_lng))?;
+            worksheet
+                .write_string(
+                    row,
+                    20,
+                    assoc.map(|a| a.status.zh_label()).unwrap_or("未匹配"),
+                )
+                .map_err(excel_error)?;
+        }
     }
-    set_widths(
-        worksheet,
-        &[
-            9.0, 14.0, 18.0, 18.0, 18.0, 30.0, 20.0, 16.0, 25.0, 42.0, 14.0, 14.0, 14.0,
-        ],
-    )
+    let mut widths = vec![
+        9.0, 14.0, 18.0, 18.0, 18.0, 30.0, 20.0, 16.0, 25.0, 42.0, 14.0, 14.0, 14.0,
+    ];
+    if has_underway {
+        widths.extend_from_slice(&[12.0, 18.0, 18.0, 18.0, 16.0, 18.0, 18.0, 20.0]);
+    }
+    set_widths(worksheet, &widths)
 }
 
 /// Algorithmic evidence: why each segment was classified the way it was.
@@ -381,7 +415,11 @@ pub fn export_results(result: &FullAnalysisResult, path: &str) -> Result<(), Str
             set_widths(worksheet, &[10.0, 16.0, 16.0, 16.0, 18.0, 12.0])?;
         }
         AnalysisMode::Droplet => {
-            export_droplet_results(&mut workbook, &result.droplet_measurements)?;
+            export_droplet_results(
+                &mut workbook,
+                &result.droplet_measurements,
+                &result.underway_associations,
+            )?;
             export_stable_segments(&mut workbook, &result.stable_segments)?;
         }
     }
@@ -473,6 +511,33 @@ pub fn export_results(result: &FullAnalysisResult, path: &str) -> Result<(), Str
                 "Heuristic, not accuracy. Manual-band segment score starts at 1.",
             )
             .map_err(excel_error)?;
+        if let Some(settings) = &result.underway_settings {
+            metadata
+                .write_string(4, 0, "走航流体延迟参数 (JSON)")
+                .map_err(excel_error)?;
+            metadata
+                .write_string(
+                    4,
+                    1,
+                    serde_json::to_string(settings).map_err(|e| e.to_string())?,
+                )
+                .map_err(excel_error)?;
+        }
+        if let Some(track) = &result.track_summary {
+            metadata
+                .write_string(5, 0, "走航轨迹文件")
+                .map_err(excel_error)?;
+            metadata
+                .write_string(
+                    5,
+                    1,
+                    format!(
+                        "{} (valid {}/{})",
+                        track.file_name, track.valid_point_count, track.point_count
+                    ),
+                )
+                .map_err(excel_error)?;
+        }
     }
     workbook.save(path).map_err(excel_error)
 }
@@ -622,7 +687,7 @@ where
             ORIGINAL_COLOR.stroke_width(2),
         ))
         .map_err(|error| format!("无法绘制原始信号：{error:?}"))?
-        .label("Original signal")
+        .label("原始信号")
         .legend(|(x, y)| PathElement::new([(x, y), (x + 34, y)], ORIGINAL_COLOR.stroke_width(2)));
     chart
         .draw_series(LineSeries::new(
@@ -633,9 +698,9 @@ where
         ))
         .map_err(|error| format!("无法绘制处理后信号：{error:?}"))?
         .label(if result.request.mode == AnalysisMode::Droplet {
-            "Detection signal"
+            "检测信号"
         } else {
-            "Processed signal"
+            "处理后信号"
         })
         .legend(|(x, y)| PathElement::new([(x, y), (x + 34, y)], PROCESSED_COLOR.stroke_width(4)));
 
@@ -652,8 +717,7 @@ where
                 .map_err(|error| format!("无法绘制平台标记：{error:?}"))?;
         }
         AnalysisMode::Droplet => {
-            // One marker per stable segment, coloured by the classified state, plus a
-            // ring per high-centred droplet and its local baseline delta.
+            // Distinguish segment roles by both marker shape and color so monochrome print stays unambiguous.
             let platform: Vec<(f64, f64)> = result
                 .stable_segments
                 .iter()
@@ -672,23 +736,37 @@ where
                 .filter(|segment| segment.kind == SegmentKind::Unknown)
                 .map(|segment| (segment.center, segment.level))
                 .collect();
-            for (label, color, points) in [
-                ("High (H)", PLATFORM_COLOR, platform),
-                ("Low baseline (L)", BOTTOM_COLOR, bottom),
-                ("Unknown", UNKNOWN_COLOR, unknown),
-            ] {
-                if points.is_empty() {
-                    continue;
-                }
+            if !platform.is_empty() {
+                chart
+                    .draw_series(platform.iter().map(|(x, y)| {
+                        EmptyElement::at((*x, *y))
+                            + Rectangle::new([(-5, -5), (5, 5)], PLATFORM_COLOR.filled())
+                    }))
+                    .map_err(|error| format!("无法绘制高平台标记：{error:?}"))?
+                    .label("高平台 (H)")
+                    .legend(|(x, y)| Rectangle::new([(x + 12, y - 5), (x + 22, y + 5)], PLATFORM_COLOR.filled()));
+            }
+            if !bottom.is_empty() {
                 chart
                     .draw_series(
-                        points
+                        bottom
                             .iter()
-                            .map(|(x, y)| Circle::new((*x, *y), 6, color.filled())),
+                            .map(|(x, y)| Circle::new((*x, *y), 6, PROCESSED_COLOR.filled())),
                     )
-                    .map_err(|error| format!("无法绘制稳定区段标记：{error:?}"))?
-                    .label(label)
-                    .legend(move |(x, y)| Circle::new((x + 17, y), 6, color.filled()));
+                    .map_err(|error| format!("无法绘制低平台标记：{error:?}"))?
+                    .label("低平台基线 (L)")
+                    .legend(|(x, y)| Circle::new((x + 17, y), 6, PROCESSED_COLOR.filled()));
+            }
+            if !unknown.is_empty() {
+                chart
+                    .draw_series(
+                        unknown
+                            .iter()
+                            .map(|(x, y)| Circle::new((*x, *y), 5, UNKNOWN_COLOR.stroke_width(2))),
+                    )
+                    .map_err(|error| format!("无法绘制未分类标记：{error:?}"))?
+                    .label("未分类 (U)")
+                    .legend(|(x, y)| Circle::new((x + 17, y), 5, UNKNOWN_COLOR.stroke_width(2)));
             }
             chart
                 .draw_series(result.droplet_measurements.iter().map(|measurement| {
@@ -699,7 +777,7 @@ where
                     )
                 }))
                 .map_err(|error| format!("无法绘制液滴标记：{error:?}"))?
-                .label("High measurement (H)")
+                .label("高平台实测点")
                 .legend(|(x, y)| Circle::new((x + 17, y), 10, MEASUREMENT_COLOR.stroke_width(4)));
             chart
                 .draw_series(result.droplet_measurements.iter().map(|m| {
@@ -867,6 +945,9 @@ mod tests {
             time_column_name: None,
             signal: Arc::new(signal),
             time: None,
+            detection_timestamps_ms: None,
+            loop_indices: None,
+            track_load_warning: None,
             dropped_rows: 0,
         }
     }

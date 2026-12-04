@@ -237,6 +237,7 @@ function draw(
   for (const point of orderedPoints) {
     const { x, y } = project(point.position);
     const active = point.id === focused;
+    const r = active ? 8 : 6;
     ctx.save();
     if (point.snappedToBoundary) {
       ctx.beginPath();
@@ -247,26 +248,56 @@ function draw(
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.beginPath();
-    ctx.arc(x, y, active ? 8 : 6, 0, 2 * Math.PI);
-    ctx.lineWidth = active ? 3 : 2;
     if (point.excludedFromSurface) {
-      ctx.globalAlpha = 0.65;
-      ctx.fillStyle = "#7a8b95";
-      ctx.strokeStyle = "#ffffff";
-    } else {
+      // Hollow dashed circle + cross conveys exclusion without relying solely on muted gray.
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 2 * Math.PI);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.fill();
+      ctx.setLineDash([2.5, 2]);
+      ctx.lineWidth = active ? 2.6 : 1.8;
+      ctx.strokeStyle = active ? "#f0b44d" : "#5d6e78";
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const c = r * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(x - c, y - c);
+      ctx.lineTo(x + c, y + c);
+      ctx.moveTo(x + c, y - c);
+      ctx.lineTo(x - c, y + c);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "#5d6e78";
+      ctx.stroke();
+    } else if (point.simulated) {
+      // Diamond shape distinguishes simulated samples from circular field points.
+      const dr = r * 1.15;
+      ctx.beginPath();
+      ctx.moveTo(x, y - dr);
+      ctx.lineTo(x + dr, y);
+      ctx.lineTo(x, y + dr);
+      ctx.lineTo(x - dr, y);
+      ctx.closePath();
+      ctx.lineWidth = active ? 3 : 2;
       ctx.strokeStyle = active ? "#f0b44d" : "#f5fafc";
-      ctx.fillStyle = point.simulated ? "#a7772c" : point.color;
+      ctx.fillStyle = "#a7772c";
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 2 * Math.PI);
+      ctx.lineWidth = active ? 3 : 2;
+      ctx.strokeStyle = active ? "#f0b44d" : "#f5fafc";
+      ctx.fillStyle = point.color;
+      ctx.fill();
+      ctx.stroke();
     }
-    ctx.fill();
-    ctx.stroke();
     ctx.restore();
   }
 
   // 5b. Concentration value pills (controlled by showValues toggle)
   if (showValues && editMode !== "draw" && layers.points.length > 0) {
     ctx.save();
-    ctx.font = '600 12px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.font = '600 13px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
     const prioritized = [
       ...layers.points.filter(point => point.id === focused),
       ...layers.points.filter(point => point.id !== focused),
@@ -773,7 +804,32 @@ export function SampleMap(props: Props) {
         ref={overlay}
         className="sample-map-overlay"
         data-on-map={ready}
+        tabIndex={0}
+        role="application"
         aria-label="采样点与水体扩散图层"
+        onKeyDown={event => {
+          const current = frame.current;
+          if (event.key === "Escape" && current.editMode === "draw") {
+            event.preventDefault();
+            lockedBounds.current = null;
+            current.onDraftCancel();
+            return;
+          }
+          if (event.key === "Enter" && current.editMode === "draw" && current.draftPolygon.length >= 3) {
+            event.preventDefault();
+            lockedBounds.current = null;
+            current.onDraftCommit(current.draftPolygon);
+            return;
+          }
+          if ((event.key === "ArrowRight" || event.key === "ArrowLeft") && current.layers.points.length > 0) {
+            event.preventDefault();
+            const pts = current.layers.points;
+            const idx = pts.findIndex(p => p.id === current.focused);
+            const delta = event.key === "ArrowRight" ? 1 : -1;
+            const nextIdx = idx < 0 ? 0 : (idx + delta + pts.length) % pts.length;
+            current.onFocus(pts[nextIdx].id);
+          }
+        }}
         onMouseDown={event => {
           if (ready) return;
           handlePointerDown(eventPixel(event), event.button, event.altKey);

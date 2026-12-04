@@ -26,3 +26,4 @@ tauri = { version = "2.11.5", features = [] }
 tauri-plugin-dialog = "2.7.3"
 tempfile = "3.23.0"
 thiserror = "2.0.20"
+zip = { version = "8.6.0", default-features = false, features = ["deflate"] }

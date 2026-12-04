@@ -178,8 +178,8 @@
   background: var(--surface-subtle);
 }
 .sampling-regime-switch button {
-  min-height: 25px;
-  padding: 2px 9px;
+  min-height: 30px;
+  padding: 4px 10px;
   border: 0;
   border-radius: 4px;
   background: transparent;

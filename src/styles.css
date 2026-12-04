@@ -1810,3 +1810,14 @@ h2 {
 .segment-inspector .segment-link { display: block; margin: 6px 0; text-align: left; }
 .delta-equation { color: var(--blue-strong); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .table-empty p { max-width: 65ch; padding: 0 12px; line-height: 1.6; }
+.checkbox-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: var(--text-small);
+  color: var(--ink-secondary);
+  cursor: pointer;
+}
+.dialog-track-strip {
+  margin-top: 12px;
+}
