@@ -7,6 +7,7 @@ mod export;
 mod models;
 mod sample_store;
 mod satellite;
+mod underway;
 
 use commands::AppState;
 use tauri::Manager;
@@ -32,6 +33,11 @@ pub fn run() {
             commands::export_chart,
             commands::write_map_export,
             commands::save_sample,
+            commands::get_underway_settings,
+            commands::save_underway_settings,
+            commands::load_track_file,
+            commands::clear_track_file,
+            commands::save_underway_samples,
             sample_store::list_samples,
             satellite::satellite_tile,
             calibration_io::read_calibration_artifact,

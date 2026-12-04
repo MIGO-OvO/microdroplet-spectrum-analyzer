@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./sampling.css";
 import {
   AlertCircle,
+  Clock3,
   Database,
   FolderOpen,
   MapPin,
@@ -21,6 +22,7 @@ import { SummaryPanel } from "./components/SummaryPanel";
 import { SaveSampleDialog } from "./components/SaveSampleDialog";
 import { SampleCoordinatesDialog } from "./components/SampleCoordinates";
 import { SampleWorkspace } from "./components/SampleWorkspace";
+import { UnderwaySettingsDialog } from "./components/UnderwaySettingsDialog";
 import {
   chooseChartPath,
   chooseDataFile,
@@ -100,6 +102,7 @@ export default function App() {
   const [pendingFile, setPendingFile] = useState<PendingFile | null>(null);
   const [loadedFile, setLoadedFile] = useState<PendingFile | null>(null);
   const [saveSampleOpen, setSaveSampleOpen] = useState(false);
+  const [underwayDialogOpen, setUnderwayDialogOpen] = useState(false);
   const [coordinateDialogOpen, setCoordinateDialogOpen] = useState(false);
   const [coordinatesByWindow, setCoordinatesByWindow] = useState<SampleCoordinatesByWindow>({});
   const [mapSamples, setMapSamples] = useState<number[]>([]);
@@ -487,6 +490,12 @@ export default function App() {
 
 
         <div className="app-actions">
+          {desktopRuntime && (
+            <button className="button secondary" type="button" onClick={() => setUnderwayDialogOpen(true)} disabled={fileBusy}>
+              <Clock3 size={17} aria-hidden="true" />
+              走航延迟与轨迹
+            </button>
+          )}
           <button className="button secondary" type="button" onClick={handleChooseFile} disabled={fileBusy}>
             <FolderOpen size={17} aria-hidden="true" />
             加载数据
@@ -622,10 +631,31 @@ export default function App() {
           setCoordinateDialogOpen(false);
         }} />}
       {saveSampleOpen && summary && result && <SaveSampleDialog summary={summary} result={result} manualCoordinates={manualCoordinates} curves={calibrationLibrary.curves}
-        onClose={() => setSaveSampleOpen(false)} onSaved={record => {
+        onClose={() => setSaveSampleOpen(false)} onSaved={saved => {
           setSaveSampleOpen(false);
-          setStatus(`已保存「${record.name}」到采样库。`);
+          if (Array.isArray(saved)) {
+            setStatus(`已按走航高平台保存 ${saved.length} 个采样点到采样库。`);
+          } else {
+            setStatus(`已保存「${saved.name}」到采样库。`);
+          }
         }} />}
+      {underwayDialogOpen && (
+        <UnderwaySettingsDialog
+          trackSummary={result?.trackSummary ?? summary?.trackSummary ?? null}
+          onClose={() => setUnderwayDialogOpen(false)}
+          onUpdated={(nextTrack, nextResult, savedSettings) => {
+            setSummary((prev) => (prev ? { ...prev, trackSummary: nextTrack } : prev));
+            if (nextResult) {
+              setResult(nextResult);
+            }
+            if (savedSettings) {
+              setStatus(
+                `已保存走航流体延迟参数：τ1=${savedSettings.tau1IntakeToTeeS}s, τ2=${savedSettings.tau2TeeToDetectorS}s。`,
+              );
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

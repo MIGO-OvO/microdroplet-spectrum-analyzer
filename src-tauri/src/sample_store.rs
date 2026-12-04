@@ -20,25 +20,27 @@ pub struct SampleSource {
     pub signal_column: usize,
     pub time_column: Option<usize>,
     pub metadata: Option<SampleMetadata>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub underway_plateau_number: Option<usize>,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CurveSnapshot {
-    id: String,
-    name: String,
-    updated_at: String,
-    slope: f64,
-    intercept: f64,
+pub struct CurveSnapshot {
+    pub id: String,
+    pub name: String,
+    pub updated_at: String,
+    pub slope: f64,
+    pub intercept: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Concentration {
-    value: f64,
-    unit: String,
-    curve: Option<CurveSnapshot>,
-    notices: Vec<String>,
+pub struct Concentration {
+    pub value: f64,
+    pub unit: String,
+    pub curve: Option<CurveSnapshot>,
+    pub notices: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,13 +158,8 @@ fn connect(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn save_at(
-    path: &Path,
-    details: SampleDetails,
-    replace: bool,
-) -> Result<Option<SamplingRecord>, String> {
-    let source = &details.source;
-    let key = match &source.metadata {
+fn source_key(source: &SampleSource) -> serde_json::Value {
+    let base = match &source.metadata {
         Some(metadata) if metadata.mission_id.is_some() && metadata.sample_id.is_some() => {
             serde_json::json!(["mission", metadata.mission_id, metadata.sample_id])
         }
@@ -172,6 +169,19 @@ fn save_at(
             metadata.as_ref().and_then(|value| value.sample_id.as_ref())
         ]),
     };
+    if let Some(plateau) = source.underway_plateau_number {
+        serde_json::json!(["underway", base, plateau])
+    } else {
+        base
+    }
+}
+
+fn save_at(
+    path: &Path,
+    details: SampleDetails,
+    replace: bool,
+) -> Result<Option<SamplingRecord>, String> {
+    let key = source_key(&details.source);
     let data = serde_json::to_string(&details).map_err(database_error)?;
     let conn = connect(path)?;
     let row = conn
@@ -222,6 +232,88 @@ pub async fn save(
         .map_err(database_error)?
 }
 
+pub fn build_underway_detail(
+    name: String,
+    analyte: String,
+    mut source: SampleSource,
+    plateau_number: usize,
+    lat_lng: Option<(f64, f64)>,
+    simulated: bool,
+    corrected_signal: f64,
+    concentration: Option<Concentration>,
+    parameters: AnalysisRequest,
+    warnings: Vec<String>,
+) -> SampleDetails {
+    source.underway_plateau_number = Some(plateau_number);
+    let mut meta = source.metadata.clone().unwrap_or_default();
+    if let Some((lat, lng)) = lat_lng {
+        meta.latitude = Some(lat);
+        meta.longitude = Some(lng);
+        meta.invalid_position = false;
+    } else {
+        meta.latitude = None;
+        meta.longitude = None;
+        meta.invalid_position = true;
+    }
+    if simulated {
+        meta.simulated = true;
+    }
+    source.metadata = Some(meta);
+    SampleDetails {
+        name,
+        analyte,
+        source,
+        concentration,
+        manual_coordinates: None,
+        response: Some(corrected_signal),
+        detection_count: 1,
+        point_count: 1,
+        parameters,
+        warnings,
+    }
+}
+
+pub fn save_batch_at(
+    path: &Path,
+    batch: Vec<SampleDetails>,
+    replace: bool,
+) -> Result<Vec<SamplingRecord>, String> {
+    let mut conn = connect(path)?;
+    let tx = conn.transaction().map_err(database_error)?;
+    let mut saved = Vec::new();
+    for details in batch {
+        let key = source_key(&details.source);
+        let data = serde_json::to_string(&details).map_err(database_error)?;
+        let row = tx
+            .query_row(
+                "INSERT INTO sampling_records (source_key, saved_at, details)
+                 VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2)
+                 ON CONFLICT(source_key) DO UPDATE SET saved_at=excluded.saved_at, details=excluded.details WHERE ?3
+                 RETURNING id, saved_at",
+                params![key.to_string(), data, replace],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(database_error)?;
+        if let Some((id, saved_at)) = row {
+            saved.push(SamplingRecord { id, saved_at, details });
+        }
+    }
+    tx.commit().map_err(database_error)?;
+    Ok(saved)
+}
+
+pub async fn save_batch(
+    app: AppHandle,
+    batch: Vec<SampleDetails>,
+    replace: bool,
+) -> Result<Vec<SamplingRecord>, String> {
+    let path = database_path(&app)?;
+    tauri::async_runtime::spawn_blocking(move || save_batch_at(&path, batch, replace))
+        .await
+        .map_err(database_error)?
+}
+
 #[tauri::command]
 pub async fn list_samples(app: AppHandle) -> Result<Vec<SamplingRecord>, String> {
     let path = database_path(&app)?;
@@ -243,6 +335,7 @@ mod tests {
                 file_name: "raw.csv".into(),
                 signal_column: 3,
                 time_column: Some(1),
+                underway_plateau_number: None,
                 metadata: Some(SampleMetadata {
                     sample_id: Some(sample_id.into()),
                     mission_id: Some("mission".into()),
@@ -310,5 +403,57 @@ mod tests {
                 .manual_coordinates,
             None
         );
+    }
+
+    #[test]
+    fn save_batch_at_stores_one_record_per_high_plateau() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("samples.sqlite3");
+        let base_source = SampleSource {
+            path: "survey.zip".into(),
+            file_name: "survey.zip".into(),
+            signal_column: 4,
+            time_column: Some(1),
+            underway_plateau_number: None,
+            metadata: Some(SampleMetadata {
+                sample_id: Some("survey_1".into()),
+                mission_id: Some("m_survey".into()),
+                ..SampleMetadata::default()
+            }),
+        };
+        let d1 = build_underway_detail(
+            "走航-#1".into(),
+            "COD".into(),
+            base_source.clone(),
+            1,
+            Some((30.001, 120.001)),
+            false,
+            0.35,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let d2 = build_underway_detail(
+            "走航-#2".into(),
+            "COD".into(),
+            base_source,
+            2,
+            Some((30.002, 120.002)),
+            false,
+            0.55,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let saved = save_batch_at(&path, vec![d1, d2], false).unwrap();
+        assert_eq!(saved.len(), 2);
+        let listed = list_at(&path).unwrap();
+        assert_eq!(listed.len(), 2);
+        let lats: Vec<Option<f64>> = listed
+            .iter()
+            .map(|r| r.details.source.metadata.as_ref().and_then(|m| m.latitude))
+            .collect();
+        assert!(lats.contains(&Some(30.001)));
+        assert!(lats.contains(&Some(30.002)));
     }
 }

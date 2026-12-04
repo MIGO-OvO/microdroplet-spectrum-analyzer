@@ -153,10 +153,12 @@ fn set_widths(worksheet: &mut rust_xlsxwriter::Worksheet, widths: &[f64]) -> Res
 fn export_droplet_results(
     workbook: &mut Workbook,
     measurements: &[DropletMeasurement],
+    associations: &[crate::underway::DropletGeoAssociation],
 ) -> Result<(), String> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name("Droplet Results").map_err(excel_error)?;
-    let headers = [
+    let has_underway = !associations.is_empty();
+    let mut headers = vec![
         "液滴 #",
         "中心位置",
         "高平台实测值",
@@ -171,6 +173,17 @@ fn export_droplet_results(
         "左低平台 ID",
         "右低平台 ID",
     ];
+    if has_underway {
+        headers.extend_from_slice(&[
+            "检测时间 (ms)",
+            "四通混合时间 (ms)",
+            "推算进样时间 (ms)",
+            "总延迟 τ1+τ2 (s)",
+            "推算纬度 (WGS84)",
+            "推算经度 (WGS84)",
+            "轨迹匹配状态",
+        ]);
+    }
     write_headers(worksheet, &headers)?;
     for (row, measurement) in measurements.iter().enumerate() {
         let row = row as u32 + 1;
@@ -215,13 +228,32 @@ fn export_droplet_results(
                 )
                 .map_err(excel_error)?;
         }
+        if has_underway {
+            let assoc = associations
+                .iter()
+                .find(|item| item.measurement_number == measurement.number);
+            write_optional(worksheet, row, 13, assoc.and_then(|a| a.detect_time_ms))?;
+            write_optional(worksheet, row, 14, assoc.and_then(|a| a.tee_mix_time_ms))?;
+            write_optional(worksheet, row, 15, assoc.and_then(|a| a.intake_time_ms))?;
+            write_optional(worksheet, row, 16, assoc.map(|a| a.total_lag_s))?;
+            write_optional(worksheet, row, 17, assoc.and_then(|a| a.wgs84_lat))?;
+            write_optional(worksheet, row, 18, assoc.and_then(|a| a.wgs84_lng))?;
+            worksheet
+                .write_string(
+                    row,
+                    19,
+                    assoc.map(|a| a.status.as_str()).unwrap_or("unmatched"),
+                )
+                .map_err(excel_error)?;
+        }
     }
-    set_widths(
-        worksheet,
-        &[
-            9.0, 14.0, 18.0, 18.0, 18.0, 30.0, 20.0, 16.0, 25.0, 42.0, 14.0, 14.0, 14.0,
-        ],
-    )
+    let mut widths = vec![
+        9.0, 14.0, 18.0, 18.0, 18.0, 30.0, 20.0, 16.0, 25.0, 42.0, 14.0, 14.0, 14.0,
+    ];
+    if has_underway {
+        widths.extend_from_slice(&[18.0, 18.0, 18.0, 16.0, 18.0, 18.0, 20.0]);
+    }
+    set_widths(worksheet, &widths)
 }
 
 /// Algorithmic evidence: why each segment was classified the way it was.
@@ -381,7 +413,11 @@ pub fn export_results(result: &FullAnalysisResult, path: &str) -> Result<(), Str
             set_widths(worksheet, &[10.0, 16.0, 16.0, 16.0, 18.0, 12.0])?;
         }
         AnalysisMode::Droplet => {
-            export_droplet_results(&mut workbook, &result.droplet_measurements)?;
+            export_droplet_results(
+                &mut workbook,
+                &result.droplet_measurements,
+                &result.underway_associations,
+            )?;
             export_stable_segments(&mut workbook, &result.stable_segments)?;
         }
     }
@@ -473,6 +509,33 @@ pub fn export_results(result: &FullAnalysisResult, path: &str) -> Result<(), Str
                 "Heuristic, not accuracy. Manual-band segment score starts at 1.",
             )
             .map_err(excel_error)?;
+        if let Some(settings) = &result.underway_settings {
+            metadata
+                .write_string(4, 0, "Underway lag settings (JSON)")
+                .map_err(excel_error)?;
+            metadata
+                .write_string(
+                    4,
+                    1,
+                    serde_json::to_string(settings).map_err(|e| e.to_string())?,
+                )
+                .map_err(excel_error)?;
+        }
+        if let Some(track) = &result.track_summary {
+            metadata
+                .write_string(5, 0, "Underway track file")
+                .map_err(excel_error)?;
+            metadata
+                .write_string(
+                    5,
+                    1,
+                    format!(
+                        "{} (valid {}/{})",
+                        track.file_name, track.valid_point_count, track.point_count
+                    ),
+                )
+                .map_err(excel_error)?;
+        }
     }
     workbook.save(path).map_err(excel_error)
 }
@@ -867,6 +930,7 @@ mod tests {
             time_column_name: None,
             signal: Arc::new(signal),
             time: None,
+            detection_timestamps_ms: None,
             dropped_rows: 0,
         }
     }

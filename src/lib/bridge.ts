@@ -9,6 +9,9 @@ import type {
   PlotSeries,
   SamplingRecord,
   SaveSampleRequest,
+  SaveUnderwaySamplesRequest,
+  TrackSummary,
+  UnderwayLagSettings,
 } from "../types";
 
 export const isTauriRuntime = () => "__TAURI_INTERNALS__" in window;
@@ -17,8 +20,18 @@ export async function chooseDataFile(): Promise<string | null> {
   const selected = await open({
     multiple: false,
     directory: false,
-    title: "选择实验数据文件",
-    filters: [{ name: "实验数据", extensions: ["csv", "xlsx", "xls"] }],
+    title: "选择实验数据或任务 ZIP 归档",
+    filters: [{ name: "实验数据与归档", extensions: ["csv", "xlsx", "xls", "zip"] }],
+  });
+  return typeof selected === "string" ? selected : null;
+}
+
+export async function chooseTrackFile(): Promise<string | null> {
+  const selected = await open({
+    multiple: false,
+    directory: false,
+    title: "选择走航 GNSS 轨迹文件 (track.csv)",
+    filters: [{ name: "GNSS 轨迹 CSV", extensions: ["csv"] }],
   });
   return typeof selected === "string" ? selected : null;
 }
@@ -118,4 +131,24 @@ export function writeMapExport(path: string, bytes: Uint8Array): Promise<{ path:
 
 export function loadPlotView(resultId: number, xMin: number, xMax: number): Promise<PlotSeries> {
   return invoke("plot_view", { resultId, xMin, xMax });
+}
+
+export function getUnderwaySettings(): Promise<UnderwayLagSettings> {
+  return invoke("get_underway_settings");
+}
+
+export function saveUnderwaySettings(settings: UnderwayLagSettings): Promise<AnalysisResponse | null> {
+  return invoke("save_underway_settings", { settings });
+}
+
+export function loadTrackFile(path: string): Promise<[TrackSummary, AnalysisResponse | null]> {
+  return invoke("load_track_file", { request: { path } });
+}
+
+export function clearTrackFile(): Promise<AnalysisResponse | null> {
+  return invoke("clear_track_file");
+}
+
+export function saveUnderwaySamples(request: SaveUnderwaySamplesRequest): Promise<SamplingRecord[]> {
+  return invoke("save_underway_samples", { request });
 }
