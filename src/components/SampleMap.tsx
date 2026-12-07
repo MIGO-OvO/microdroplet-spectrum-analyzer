@@ -468,8 +468,9 @@ function fitDomain(map: MapLibreMap, points: MapLayers["points"], polygon: Posit
 }
 
 export function SampleMap(props: Props) {
-  const { desktop, layers, mode, showValues, editMode, activeRegionId } = props;
+  const { desktop, layers, mode, focused, showValues, editMode, activeRegionId } = props;
   const frame = useRef(props);
+  const containerRef = useRef<HTMLDivElement>(null);
   const mapHost = useRef<HTMLDivElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const offscreen = useRef<HTMLCanvasElement | null>(null);
@@ -542,8 +543,10 @@ export function SampleMap(props: Props) {
   useEffect(() => {
     if (editMode !== "draw") return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        lockedBounds.current = null;
         frame.current.onDraftCancel();
       } else if (event.key === "Backspace" && frame.current.draftPolygon.length > 0) {
         event.preventDefault();
@@ -743,6 +746,7 @@ export function SampleMap(props: Props) {
       });
       viewport.on("render", redraw);
       viewport.on("mousedown", event => {
+        containerRef.current?.focus({ preventScroll: true });
         handlePointerDown(event.point, event.originalEvent.button, event.originalEvent.altKey);
       });
       viewport.on("mousemove", event => {
@@ -792,44 +796,62 @@ export function SampleMap(props: Props) {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
 
+  const focusedPoint = focused == null ? null : layers.points.find(p => p.id === focused) ?? null;
+
   return (
     <div
+      ref={containerRef}
       className="sampling-map-display"
       data-layer={mode}
+      tabIndex={0}
+      role="application"
+      aria-label="采样点与水体扩散图层"
       style={{ cursor: cursorMode }}
+      onMouseDown={() => containerRef.current?.focus({ preventScroll: true })}
       onMouseLeave={() => setHoverReading(null)}
+      onKeyDown={event => {
+        const current = frame.current;
+        if (event.key === "Escape" && current.editMode === "draw") {
+          event.preventDefault();
+          event.stopPropagation();
+          lockedBounds.current = null;
+          current.onDraftCancel();
+          return;
+        }
+        if (event.key === "Backspace" && current.editMode === "draw" && current.draftPolygon.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          current.onDraftChange(current.draftPolygon.slice(0, -1));
+          return;
+        }
+        if (event.key === "Enter" && current.editMode === "draw" && current.draftPolygon.length >= 3) {
+          event.preventDefault();
+          event.stopPropagation();
+          lockedBounds.current = null;
+          current.onDraftCommit(current.draftPolygon);
+          return;
+        }
+        if (
+          current.editMode === "none"
+          && (event.key === "ArrowRight" || event.key === "ArrowLeft")
+          && current.layers.points.length > 0
+        ) {
+          event.preventDefault();
+          const pts = current.layers.points;
+          const idx = pts.findIndex(p => p.id === current.focused);
+          const delta = event.key === "ArrowRight" ? 1 : -1;
+          const nextIdx = idx < 0
+            ? (delta > 0 ? 0 : pts.length - 1)
+            : (idx + delta + pts.length) % pts.length;
+          current.onFocus(pts[nextIdx].id);
+        }
+      }}
     >
       <div ref={mapHost} className="sample-satellite" role="region" aria-label="Google 卫星地图" aria-hidden={!ready} />
       <canvas
         ref={overlay}
         className="sample-map-overlay"
         data-on-map={ready}
-        tabIndex={0}
-        role="application"
-        aria-label="采样点与水体扩散图层"
-        onKeyDown={event => {
-          const current = frame.current;
-          if (event.key === "Escape" && current.editMode === "draw") {
-            event.preventDefault();
-            lockedBounds.current = null;
-            current.onDraftCancel();
-            return;
-          }
-          if (event.key === "Enter" && current.editMode === "draw" && current.draftPolygon.length >= 3) {
-            event.preventDefault();
-            lockedBounds.current = null;
-            current.onDraftCommit(current.draftPolygon);
-            return;
-          }
-          if ((event.key === "ArrowRight" || event.key === "ArrowLeft") && current.layers.points.length > 0) {
-            event.preventDefault();
-            const pts = current.layers.points;
-            const idx = pts.findIndex(p => p.id === current.focused);
-            const delta = event.key === "ArrowRight" ? 1 : -1;
-            const nextIdx = idx < 0 ? 0 : (idx + delta + pts.length) % pts.length;
-            current.onFocus(pts[nextIdx].id);
-          }
-        }}
         onMouseDown={event => {
           if (ready) return;
           handlePointerDown(eventPixel(event), event.button, event.altKey);
@@ -888,6 +910,11 @@ export function SampleMap(props: Props) {
           理论浓度 <strong>{formatConcentrationLabel(hoverReading.value)}</strong> {hoverReading.unit}
         </div>
       )}
+      <div className="visually-hidden" role="status" aria-live="polite">
+        {focusedPoint
+          ? `当前选中采样点：${focusedPoint.name}${focusedPoint.value !== null ? `，浓度 ${formatConcentrationLabel(focusedPoint.value)} ${focusedPoint.unit}` : ""}${focusedPoint.simulated ? "（模拟数据）" : ""}${focusedPoint.excludedFromSurface ? "（未参与浓度面计算）" : ""}`
+          : ""}
+      </div>
     </div>
   );
 }

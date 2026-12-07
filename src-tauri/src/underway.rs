@@ -1,16 +1,17 @@
 use std::{
+    collections::HashMap,
     fs,
-    io::Read,
+    io::{Read, Write},
     path::{Path, PathBuf},
 };
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
-use crate::models::DropletMeasurement;
+use crate::models::{DropletMeasurement, StableSegment};
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
+#[serde(default, rename_all = "camelCase")]
 pub struct UnderwayLagSettings {
     pub tau1_intake_to_tee_s: f64,
     pub tau2_tee_to_detector_s: f64,
@@ -82,13 +83,23 @@ pub fn save_settings_to_path(
     settings: &UnderwayLagSettings,
 ) -> Result<UnderwayLagSettings, String> {
     settings.validate()?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|error| format!("创建走航配置目录失败：{error}"))?;
-    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("创建走航配置目录失败：{error}"))?;
     let body = serde_json::to_string_pretty(settings)
         .map_err(|error| format!("序列化走航延迟配置失败：{error}"))?;
-    fs::write(path, body).map_err(|error| format!("保存走航延迟配置失败：{error}"))?;
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .map_err(|error| format!("创建走航临时配置文件失败：{error}"))?;
+    temp.write_all(body.as_bytes())
+        .map_err(|error| format!("写入走航延迟配置失败：{error}"))?;
+    temp.as_file()
+        .sync_all()
+        .map_err(|error| format!("刷盘走航延迟配置失败：{error}"))?;
+    temp.persist(path)
+        .map_err(|error| format!("保存走航延迟配置失败：{}", error.error))?;
     Ok(settings.clone())
 }
 
@@ -205,7 +216,7 @@ pub struct DropletGeoAssociation {
 fn find_header(headers: &csv::StringRecord, candidates: &[&str]) -> Option<usize> {
     let normalized: Vec<String> = headers
         .iter()
-        .map(|h| h.trim().trim_start_matches('\u{feff}').to_ascii_lowercase())
+        .map(|h| h.trim_start_matches('\u{feff}').trim().to_ascii_lowercase())
         .collect();
     candidates
         .iter()
@@ -271,10 +282,11 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
-        let simulated = simulated_col
+        let explicit_simulated = simulated_col
             .and_then(|idx| row.get(idx))
             .map(|raw| parse_bool_flag(Some(raw), false))
-            .unwrap_or_else(|| position_source.as_deref() == Some("lab_sim"));
+            .unwrap_or(false);
+        let simulated = explicit_simulated || position_source.as_deref() == Some("lab_sim");
         let preroll = preroll_col
             .and_then(|idx| row.get(idx))
             .map(|raw| parse_bool_flag(Some(raw), false))
@@ -294,7 +306,31 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
         return Err("轨迹 CSV 中没有有效的轨迹记录。".into());
     }
     points.sort_by(|a, b| a.timestamp_ms.total_cmp(&b.timestamp_ms));
-    Ok(TrackDataset { file_name, points })
+    let mut deduped: Vec<TrackPoint> = Vec::with_capacity(points.len());
+    for pt in points {
+        if let Some(prev) = deduped.last_mut()
+            && (prev.timestamp_ms - pt.timestamp_ms).abs() <= 1e-9
+        {
+            let prefer_incoming = (!prev.valid && pt.valid)
+                || (prev.valid && pt.valid && (prev.preroll || !pt.preroll));
+            if prefer_incoming {
+                prev.wgs84_lat = pt.wgs84_lat;
+                prev.wgs84_lng = pt.wgs84_lng;
+                prev.valid = pt.valid;
+                if pt.position_source.is_some() {
+                    prev.position_source = pt.position_source;
+                }
+            }
+            prev.simulated = prev.simulated || pt.simulated;
+            prev.preroll = prev.preroll && pt.preroll;
+            continue;
+        }
+        deduped.push(pt);
+    }
+    Ok(TrackDataset {
+        file_name,
+        points: deduped,
+    })
 }
 
 pub fn load_track_from_path(path: &Path) -> Result<TrackDataset, String> {
@@ -308,101 +344,212 @@ pub fn load_track_from_path(path: &Path) -> Result<TrackDataset, String> {
     load_track_from_reader(file, name)
 }
 
+fn time_tol_ms(t: f64) -> f64 {
+    (t.abs() * 1e-14).max(1e-2)
+}
+
+fn interpolate_longitude(a: f64, b: f64, alpha: f64) -> f64 {
+    let mut delta = b - a;
+    if delta > 180.0 {
+        delta -= 360.0;
+    } else if delta < -180.0 {
+        delta += 360.0;
+    }
+    let mut lng = a + alpha * delta;
+    if lng > 180.0 {
+        lng -= 360.0;
+    } else if lng < -180.0 {
+        lng += 360.0;
+    }
+    lng
+}
+
+fn segment_detect_time_ms(
+    m: &DropletMeasurement,
+    segment: Option<&StableSegment>,
+    timestamps: Option<&[Option<f64>]>,
+) -> Option<f64> {
+    let ts = timestamps?;
+    if let Some(seg) = segment
+        && seg.start_index < ts.len()
+    {
+        let end = seg.end_index.min(ts.len() - 1);
+        let slice = &ts[seg.start_index..=end];
+        let first = slice.iter().flatten().copied().find(|v| v.is_finite());
+        let last = slice.iter().rev().flatten().copied().find(|v| v.is_finite());
+        if let (Some(a), Some(b)) = (first, last) {
+            return Some(0.5 * (a + b));
+        }
+    }
+    ts.get(m.center_index)
+        .copied()
+        .flatten()
+        .filter(|v| v.is_finite())
+}
+
+fn segment_loop_index(
+    m: &DropletMeasurement,
+    segment: Option<&StableSegment>,
+    loop_indices: Option<&[Option<i64>]>,
+) -> Option<i64> {
+    let loops = loop_indices?;
+    let center_loop = loops.get(m.center_index).copied().flatten();
+    if let Some(seg) = segment
+        && seg.start_index < loops.len()
+    {
+        let end = seg.end_index.min(loops.len() - 1);
+        let mut counts: HashMap<i64, usize> = HashMap::new();
+        for item in &loops[seg.start_index..=end] {
+            if let Some(v) = item {
+                *counts.entry(*v).or_insert(0) += 1;
+            }
+        }
+        if let Some((&best_loop, _)) = counts.iter().max_by(|&(&la, &ca), &(&lb, &cb)| {
+            ca.cmp(&cb)
+                .then_with(|| (Some(la) == center_loop).cmp(&(Some(lb) == center_loop)))
+                .then_with(|| lb.cmp(&la))
+        }) {
+            return Some(best_loop);
+        }
+    }
+    center_loop
+}
+
+fn unlocated_assoc(
+    m: &DropletMeasurement,
+    loop_index: Option<i64>,
+    detect_time_ms: Option<f64>,
+    tee_mix_time_ms: Option<f64>,
+    intake_time_ms: Option<f64>,
+    total_lag_s: f64,
+    status: GeoAssociationStatus,
+) -> DropletGeoAssociation {
+    DropletGeoAssociation {
+        measurement_number: m.number,
+        high_segment: m.high_segment,
+        loop_index,
+        detect_time_ms,
+        tee_mix_time_ms,
+        intake_time_ms,
+        total_lag_s,
+        wgs84_lat: None,
+        wgs84_lng: None,
+        interpolated: false,
+        simulated: false,
+        preroll_used: false,
+        track_gap_s: None,
+        status,
+    }
+}
+
 pub fn associate_droplets(
     measurements: &[DropletMeasurement],
-    detection_timestamps_ms: Option<&[f64]>,
+    segments: &[StableSegment],
+    detection_timestamps_ms: Option<&[Option<f64>]>,
     loop_indices: Option<&[Option<i64>]>,
     track: Option<&TrackDataset>,
     settings: &UnderwayLagSettings,
 ) -> Vec<DropletGeoAssociation> {
-    let total_lag_s = settings.total_lag_s();
+    let settings_valid = settings.validate().is_ok();
+    let total_lag_s = if settings_valid {
+        settings.total_lag_s()
+    } else {
+        0.0
+    };
+    let segment_map: HashMap<usize, &StableSegment> =
+        segments.iter().map(|s| (s.number, s)).collect();
+
     measurements
         .iter()
         .map(|m| {
-            let loop_index = loop_indices
-                .and_then(|loops| loops.get(m.center_index).copied())
-                .flatten();
-            let detect_time_ms = detection_timestamps_ms.and_then(|ts| ts.get(m.center_index).copied());
+            let segment = segment_map.get(&m.high_segment).copied();
+            let loop_index = segment_loop_index(m, segment, loop_indices);
+            let detect_time_ms = segment_detect_time_ms(m, segment, detection_timestamps_ms);
             let Some(detect_ms) = detect_time_ms else {
-                return DropletGeoAssociation {
-                    measurement_number: m.number,
-                    high_segment: m.high_segment,
+                return unlocated_assoc(
+                    m,
                     loop_index,
-                    detect_time_ms: None,
-                    tee_mix_time_ms: None,
-                    intake_time_ms: None,
+                    None,
+                    None,
+                    None,
                     total_lag_s,
-                    wgs84_lat: None,
-                    wgs84_lng: None,
-                    interpolated: false,
-                    simulated: false,
-                    preroll_used: false,
-                    track_gap_s: None,
-                    status: GeoAssociationStatus::MissingDetectTimestamp,
-                };
+                    GeoAssociationStatus::MissingDetectTimestamp,
+                );
             };
+            if !settings_valid {
+                return unlocated_assoc(
+                    m,
+                    loop_index,
+                    Some(detect_ms),
+                    None,
+                    None,
+                    total_lag_s,
+                    GeoAssociationStatus::NoTrack,
+                );
+            }
             let tee_mix_ms = detect_ms - settings.tau2_tee_to_detector_s * 1000.0;
             let intake_ms = detect_ms - total_lag_s * 1000.0;
-            let Some(track_data) = track.filter(|t| !t.points.is_empty()) else {
-                return DropletGeoAssociation {
-                    measurement_number: m.number,
-                    high_segment: m.high_segment,
+            if !tee_mix_ms.is_finite() || !intake_ms.is_finite() {
+                return unlocated_assoc(
+                    m,
                     loop_index,
-                    detect_time_ms: Some(detect_ms),
-                    tee_mix_time_ms: Some(tee_mix_ms),
-                    intake_time_ms: Some(intake_ms),
+                    Some(detect_ms),
+                    None,
+                    None,
                     total_lag_s,
-                    wgs84_lat: None,
-                    wgs84_lng: None,
-                    interpolated: false,
-                    simulated: false,
-                    preroll_used: false,
-                    track_gap_s: None,
-                    status: GeoAssociationStatus::NoTrack,
-                };
+                    GeoAssociationStatus::MissingDetectTimestamp,
+                );
+            }
+            let Some(track_data) = track.filter(|t| !t.points.is_empty()) else {
+                return unlocated_assoc(
+                    m,
+                    loop_index,
+                    Some(detect_ms),
+                    Some(tee_mix_ms),
+                    Some(intake_ms),
+                    total_lag_s,
+                    GeoAssociationStatus::NoTrack,
+                );
             };
 
             let points = &track_data.points;
-            if intake_ms < points[0].timestamp_ms - 1e-6 {
-                return DropletGeoAssociation {
-                    measurement_number: m.number,
-                    high_segment: m.high_segment,
+            let start_tol = time_tol_ms(points[0].timestamp_ms);
+            if intake_ms < points[0].timestamp_ms - start_tol {
+                return unlocated_assoc(
+                    m,
                     loop_index,
-                    detect_time_ms: Some(detect_ms),
-                    tee_mix_time_ms: Some(tee_mix_ms),
-                    intake_time_ms: Some(intake_ms),
+                    Some(detect_ms),
+                    Some(tee_mix_ms),
+                    Some(intake_ms),
                     total_lag_s,
-                    wgs84_lat: None,
-                    wgs84_lng: None,
-                    interpolated: false,
-                    simulated: false,
-                    preroll_used: false,
-                    track_gap_s: None,
-                    status: GeoAssociationStatus::BeforeTrackStart,
-                };
+                    GeoAssociationStatus::BeforeTrackStart,
+                );
             }
-            if intake_ms > points[points.len() - 1].timestamp_ms + 1e-6 {
-                return DropletGeoAssociation {
-                    measurement_number: m.number,
-                    high_segment: m.high_segment,
+            let end_tol = time_tol_ms(points[points.len() - 1].timestamp_ms);
+            if intake_ms > points[points.len() - 1].timestamp_ms + end_tol {
+                return unlocated_assoc(
+                    m,
                     loop_index,
-                    detect_time_ms: Some(detect_ms),
-                    tee_mix_time_ms: Some(tee_mix_ms),
-                    intake_time_ms: Some(intake_ms),
+                    Some(detect_ms),
+                    Some(tee_mix_ms),
+                    Some(intake_ms),
                     total_lag_s,
-                    wgs84_lat: None,
-                    wgs84_lng: None,
-                    interpolated: false,
-                    simulated: false,
-                    preroll_used: false,
-                    track_gap_s: None,
-                    status: GeoAssociationStatus::AfterTrackEnd,
-                };
+                    GeoAssociationStatus::AfterTrackEnd,
+                );
             }
 
             let idx = points.partition_point(|pt| pt.timestamp_ms <= intake_ms);
-            if idx > 0 && (points[idx - 1].timestamp_ms - intake_ms).abs() <= 1e-6 {
-                let pt = &points[idx - 1];
+            let tol = time_tol_ms(intake_ms);
+            let exact_candidate = [idx.checked_sub(1), (idx < points.len()).then_some(idx)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| {
+                    let diff = (points[i].timestamp_ms - intake_ms).abs();
+                    (diff <= tol).then_some((i, diff))
+                })
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            if let Some((exact_idx, _)) = exact_candidate {
+                let pt = &points[exact_idx];
                 if !pt.valid {
                     return DropletGeoAssociation {
                         measurement_number: m.number,
@@ -443,8 +590,31 @@ pub fn associate_droplets(
                 };
             }
 
-            let left = &points[idx.saturating_sub(1)];
-            let right = &points[idx.min(points.len() - 1)];
+            if idx == 0 {
+                return unlocated_assoc(
+                    m,
+                    loop_index,
+                    Some(detect_ms),
+                    Some(tee_mix_ms),
+                    Some(intake_ms),
+                    total_lag_s,
+                    GeoAssociationStatus::BeforeTrackStart,
+                );
+            }
+            if idx >= points.len() {
+                return unlocated_assoc(
+                    m,
+                    loop_index,
+                    Some(detect_ms),
+                    Some(tee_mix_ms),
+                    Some(intake_ms),
+                    total_lag_s,
+                    GeoAssociationStatus::AfterTrackEnd,
+                );
+            }
+
+            let left = &points[idx - 1];
+            let right = &points[idx];
             let gap_ms = (right.timestamp_ms - left.timestamp_ms).max(0.0);
             let gap_s = gap_ms / 1000.0;
             if !left.valid || !right.valid {
@@ -496,7 +666,7 @@ pub fn associate_droplets(
             let lng = left
                 .wgs84_lng
                 .zip(right.wgs84_lng)
-                .map(|(a, b)| a + alpha * (b - a));
+                .map(|(a, b)| interpolate_longitude(a, b, alpha));
             let simulated = left.simulated || right.simulated;
             let preroll_used = left.preroll || right.preroll;
             DropletGeoAssociation {
@@ -592,7 +762,13 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
         // m3 detect=113500 -> intake=103500 -> touches gps_lost at 103000
         // m4 detect=120000 -> intake=110000 -> gap between 104000 and 120000 is 16s > 5s
         // m5 detect=140000 -> intake=130000 -> after track end
-        let timestamps = vec![105_000.0, 111_000.0, 113_500.0, 120_000.0, 140_000.0];
+        let timestamps = vec![
+            Some(105_000.0),
+            Some(111_000.0),
+            Some(113_500.0),
+            Some(120_000.0),
+            Some(140_000.0),
+        ];
         let measurements = vec![
             dummy_measurement(1, 1, 0),
             dummy_measurement(2, 3, 1),
@@ -602,7 +778,7 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
         ];
 
         let loops = vec![Some(1), Some(2), Some(2), Some(3), Some(4)];
-        let assocs = associate_droplets(&measurements, Some(&timestamps), Some(&loops), Some(&track), &settings);
+        let assocs = associate_droplets(&measurements, &[], Some(&timestamps), Some(&loops), Some(&track), &settings);
         assert_eq!(assocs[0].status, GeoAssociationStatus::TrackGapExceeded);
         assert_eq!(assocs[0].loop_index, Some(1));
         assert!(assocs[0].preroll_used);
@@ -625,10 +801,122 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
             max_track_gap_s: 15.0,
             ..settings
         };
-        let wide_assocs = associate_droplets(&measurements[..1], Some(&timestamps), Some(&loops), Some(&track), &wide);
+        let wide_assocs = associate_droplets(&measurements[..1], &[], Some(&timestamps), Some(&loops), Some(&track), &wide);
         assert_eq!(wide_assocs[0].status, GeoAssociationStatus::Interpolated);
         assert_eq!(wide_assocs[0].loop_index, Some(1));
         assert!(wide_assocs[0].preroll_used);
         assert!((wide_assocs[0].wgs84_lat.unwrap() - 30.0005).abs() < 1e-9);
+    }
+
+    #[test]
+    fn covers_all_statuses_ulp_epoch_duplicates_lab_sim_and_antimeridian() {
+        // Partial JSON serde(default)
+        let partial: UnderwayLagSettings = serde_json::from_str(r#"{"tau1IntakeToTeeS": 2.5}"#).unwrap();
+        assert_eq!(partial.tau1_intake_to_tee_s, 2.5);
+        assert_eq!(partial.tau2_tee_to_detector_s, 0.0);
+        assert_eq!(partial.max_track_gap_s, 5.0);
+
+        // BOM + whitespace header, duplicate timestamps, blank simulated masked by lab_sim, antimeridian
+        let base_ms: f64 = 1_770_000_000_000.0;
+        let csv_data = format!(
+            "\u{feff} received_at_ms,wgs84_lat,wgs84_lng,valid,position_source,simulated,preroll\n\
+             {t2},10.0,-179.9,true,gps,false,false\n\
+             {t0},10.0,179.9,true,gps,,true\n\
+             {t0},,,false,gps_lost,false,true\n\
+             {t1},20.0,179.95,true,lab_sim,,false\n\
+             {t3},30.0,180.0,true,gps,false,false\n",
+            t0 = base_ms as i64,
+            t1 = (base_ms + 1_000.0) as i64,
+            t2 = (base_ms + 2_000.0) as i64,
+            t3 = (base_ms + 10_000.0) as i64,
+        );
+        let track = load_track_from_reader(csv_data.as_bytes(), "track.csv".into()).unwrap();
+        assert_eq!(track.points.len(), 4);
+        assert!(track.points[0].valid);
+        assert!(track.points[1].simulated);
+
+        let settings = UnderwayLagSettings {
+            tau1_intake_to_tee_s: 1.5,
+            tau2_tee_to_detector_s: 2.5,
+            max_track_gap_s: 5.0,
+        };
+        // total lag = 4000 ms
+        // idx 0: missing detect ts (NaN) -> MissingDetectTimestamp
+        // idx 1: left tolerance match on t0 + 0.002 ms -> Exact
+        // idx 2: right-edge match within tol (t2 - 0.002 ms) -> Exact on t2 even though idx-1 is t1
+        // idx 3: t1 exact -> Simulated
+        // idx 4: t0 - 1.0 -> BeforeTrackStart
+        // idx 5: antimeridian midpoint between t0 (179.9) and t2 (-179.9): test separately with clean 2-pt track
+        let timestamps = vec![
+            Some(f64::NAN),
+            Some(base_ms + 4_000.0 + 0.002),
+            Some(base_ms + 6_000.0 - 0.002),
+            Some(base_ms + 5_000.0),
+            Some(base_ms + 3_990.0),
+        ];
+        let measurements: Vec<_> = (0..5).map(|i| dummy_measurement(i + 1, i + 1, i)).collect();
+        let assocs = associate_droplets(&measurements, &[], Some(&timestamps), None, Some(&track), &settings);
+        assert_eq!(assocs[0].status, GeoAssociationStatus::MissingDetectTimestamp);
+        assert_eq!(assocs[1].status, GeoAssociationStatus::Exact);
+        assert_eq!(assocs[2].status, GeoAssociationStatus::Exact);
+        assert_eq!(assocs[2].wgs84_lng, Some(-179.9));
+        assert_eq!(assocs[3].status, GeoAssociationStatus::Simulated);
+        assert_eq!(assocs[4].status, GeoAssociationStatus::BeforeTrackStart);
+
+        // NoTrack
+        let no_track = associate_droplets(&measurements[1..2], &[], Some(&timestamps), None, None, &settings);
+        assert_eq!(no_track[0].status, GeoAssociationStatus::NoTrack);
+
+        // Antimeridian 179.9 <-> -179.9 midpoint = +/-180.0
+        let anti_csv = format!(
+            "received_at_ms,wgs84_lat,wgs84_lng,valid\n{t0},10.0,179.9,true\n{t1},10.0,-179.9,true\n",
+            t0 = base_ms as i64,
+            t1 = (base_ms + 2_000.0) as i64,
+        );
+        let anti_track = load_track_from_reader(anti_csv.as_bytes(), "anti.csv".into()).unwrap();
+        let anti_ts = vec![Some(base_ms + 5_000.0)];
+        let anti_assoc = associate_droplets(
+            &[dummy_measurement(1, 1, 0)],
+            &[],
+            Some(&anti_ts),
+            None,
+            Some(&anti_track),
+            &settings,
+        );
+        assert_eq!(anti_assoc[0].status, GeoAssociationStatus::Interpolated);
+        assert!((anti_assoc[0].wgs84_lng.unwrap().abs() - 180.0).abs() < 1e-6);
+
+        // Segment temporal midpoint & modal loop_index when center_index lacks ts and is minority loop
+        let seg = StableSegment {
+            number: 1,
+            start_index: 0,
+            end_index: 4,
+            center_index: 2,
+            start: 0.0,
+            end: 4.0,
+            center: 2.0,
+            level: 0.4,
+            standard_deviation: 0.0,
+            mad: 0.0,
+            slope: 0.0,
+            length: 5,
+            effective_length: 5,
+            kind: crate::models::SegmentKind::Platform,
+            confidence: 1.0,
+        };
+        let seg_ts = vec![Some(base_ms + 4_000.0), Some(base_ms + 4_500.0), None, Some(base_ms + 5_500.0), Some(base_ms + 6_000.0)];
+        let seg_loops = vec![Some(7), Some(7), Some(6), Some(7), Some(7)];
+        let seg_assoc = associate_droplets(
+            &[dummy_measurement(1, 1, 2)],
+            &[seg],
+            Some(&seg_ts),
+            Some(&seg_loops),
+            Some(&anti_track),
+            &settings,
+        );
+        // midpoint of first (base+4000) and last (base+6000) = base+5000 -> intake = base+1000
+        assert_eq!(seg_assoc[0].detect_time_ms, Some(base_ms + 5_000.0));
+        assert_eq!(seg_assoc[0].loop_index, Some(7));
+        assert_eq!(seg_assoc[0].status, GeoAssociationStatus::Interpolated);
     }
 }

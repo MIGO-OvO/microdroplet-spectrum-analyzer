@@ -532,6 +532,7 @@ export function buildMapLayers(records: SamplingRecord[], domain?: WaterDomainCo
     excludedIds: Set<number>,
   ): MapPoint[] => samples.map(({ record, position }) => {
     const eligible = surfaceEligible(record);
+    const simulated = record.source.metadata?.simulated ?? false;
     return {
       id: record.id,
       name: record.name,
@@ -539,9 +540,9 @@ export function buildMapLayers(records: SamplingRecord[], domain?: WaterDomainCo
       value: record.concentration ? record.concentration.value : null,
       unit: record.concentration ? normalizeUnit(record.concentration.unit) : "",
       color: rangeForColor && eligible ? color(record.concentration!.value, rangeForColor) : "#327da4",
-      simulated: record.source.metadata?.simulated ?? false,
+      simulated,
       snappedToBoundary: snappedIds.has(record.id),
-      excludedFromSurface: excludedIds.has(record.id),
+      excludedFromSurface: excludedIds.has(record.id) || (!eligible && !simulated),
     };
   });
 

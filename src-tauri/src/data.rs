@@ -6,8 +6,44 @@ use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
-use tempfile::NamedTempFile;
 use zip::ZipArchive;
+
+const MAX_ZIP_RAW_CSV_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_ZIP_TRACK_CSV_BYTES: u64 = 128 * 1024 * 1024;
+
+struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = (self.remaining.saturating_add(1) as usize).min(buf.len());
+        if cap == 0 {
+            return Ok(0);
+        }
+        let n = self.inner.read(&mut buf[..cap])?;
+        if (n as u64) > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("ZIP 条目超出安全大小上限 ({} 字节)", self.limit),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
 
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -19,10 +55,11 @@ fn file_name(path: &Path) -> String {
 fn columns(headers: impl Iterator<Item = String>) -> Vec<ColumnInfo> {
     let mut columns: Vec<ColumnInfo> = Vec::new();
     for (index, raw) in headers.enumerate() {
-        let base = if raw.trim().is_empty() {
+        let stripped = raw.trim_start_matches('\u{feff}').trim();
+        let base = if stripped.is_empty() {
             format!("列 {}", index + 1)
         } else {
-            raw.trim().to_owned()
+            stripped.to_owned()
         };
         let name = if columns.iter().any(|column| column.name == base) {
             format!("{base} ({})", index + 1)
@@ -40,6 +77,102 @@ struct TableInfo {
     samples: Vec<SampleMetadata>,
 }
 
+fn visit_csv_reader<R: Read>(
+    reader: R,
+    mut visit: impl FnMut(&[ColumnInfo], &dyn Fn(usize) -> Option<f64>, Option<&str>),
+) -> Result<TableInfo, String> {
+    let mut count = 0;
+    let mut groups = SampleGroups::default();
+    let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
+    let columns = columns(
+        csv_reader
+            .headers()
+            .map_err(|e| format!("无法读取表头：{e}"))?
+            .iter()
+            .map(str::to_owned),
+    );
+    if columns.is_empty() {
+        return Err("数据文件没有可用列。".into());
+    }
+    let sample_columns = SampleColumns::find(&columns);
+    let mut row = csv::StringRecord::new();
+    while csv_reader
+        .read_record(&mut row)
+        .map_err(|e| format!("CSV 数据行格式错误：{e}"))?
+    {
+        let sample_key = sample_columns
+            .as_ref()
+            .map(|fields| groups.observe(fields, &row));
+        visit(
+            &columns,
+            &|index| {
+                row.get(index)
+                    .and_then(|value| value.trim().parse::<f64>().ok())
+                    .filter(|value| value.is_finite())
+            },
+            sample_key,
+        );
+        count += 1;
+    }
+    Ok(TableInfo {
+        columns,
+        count,
+        samples: groups.samples,
+    })
+}
+
+fn is_zip_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+}
+
+fn pick_shallowest(slot: &mut Option<(usize, usize)>, depth: usize, idx: usize) {
+    if slot.is_none_or(|(best_depth, _)| depth < best_depth) {
+        *slot = Some((depth, idx));
+    }
+}
+
+fn select_zip_entries(archive: &mut ZipArchive<File>) -> Result<(usize, Option<usize>), String> {
+    let mut raw_choice: Option<(usize, usize)> = None;
+    let mut fallback_choice: Option<(usize, usize)> = None;
+    let mut track_choice: Option<(usize, usize)> = None;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        let lower = entry.name().replace('\\', "/").to_ascii_lowercase();
+        let trimmed = lower.trim_start_matches('/');
+        if trimmed.starts_with("__macosx/") || trimmed.contains("/__macosx/") {
+            continue;
+        }
+        let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
+        if base.starts_with("._") {
+            continue;
+        }
+        let depth = trimmed.matches('/').count();
+        if base == "raw.csv" {
+            pick_shallowest(&mut raw_choice, depth, idx);
+        } else if base == "track.csv" {
+            pick_shallowest(&mut track_choice, depth, idx);
+        } else if base.ends_with(".csv")
+            && !matches!(base, "summary.csv" | "sample_results.csv")
+            && !trimmed.starts_with("raw_csv/")
+            && !trimmed.contains("/raw_csv/")
+        {
+            pick_shallowest(&mut fallback_choice, depth, idx);
+        }
+    }
+    let chosen_raw = raw_choice
+        .or(fallback_choice)
+        .map(|(_, idx)| idx)
+        .ok_or("ZIP 归档中未找到 raw.csv 或原始采样 CSV 文件。")?;
+    Ok((chosen_raw, track_choice.map(|(_, idx)| idx)))
+}
+
 // Stream CSV records and inspect Excel cells directly: no second table of owned strings.
 fn visit_table(
     path: &Path,
@@ -50,44 +183,14 @@ fn visit_table(
         .and_then(|value| value.to_str())
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let mut count = 0;
-    let mut groups = SampleGroups::default();
-    let columns = match extension.as_str() {
+    match extension.as_str() {
         "csv" => {
-            let mut reader = csv::ReaderBuilder::new()
-                .flexible(true)
-                .from_path(path)
-                .map_err(|e| format!("无法读取 CSV：{e}"))?;
-            let columns = columns(
-                reader
-                    .headers()
-                    .map_err(|e| format!("无法读取表头：{e}"))?
-                    .iter()
-                    .map(str::to_owned),
-            );
-            let sample_columns = SampleColumns::find(&columns);
-            let mut row = csv::StringRecord::new();
-            while reader
-                .read_record(&mut row)
-                .map_err(|e| format!("CSV 数据行格式错误：{e}"))?
-            {
-                let sample_key = sample_columns
-                    .as_ref()
-                    .map(|fields| groups.observe(fields, &row));
-                visit(
-                    &columns,
-                    &|index| {
-                        row.get(index)
-                            .and_then(|value| value.trim().parse::<f64>().ok())
-                            .filter(|value| value.is_finite())
-                    },
-                    sample_key,
-                );
-                count += 1;
-            }
-            columns
+            let file = File::open(path).map_err(|e| format!("无法读取 CSV：{e}"))?;
+            visit_csv_reader(std::io::BufReader::new(file), visit)
         }
         "xlsx" | "xls" | "xlsb" | "ods" => {
+            let mut count = 0;
+            let groups = SampleGroups::default();
             let mut workbook =
                 open_workbook_auto(path).map_err(|e| format!("无法打开 Excel：{e}"))?;
             let range = workbook
@@ -109,74 +212,51 @@ fn visit_table(
                 );
                 count += 1;
             }
-            columns
+            if columns.is_empty() {
+                return Err("数据文件没有可用列。".into());
+            }
+            Ok(TableInfo {
+                columns,
+                count,
+                samples: groups.samples,
+            })
         }
-        _ => return Err("仅支持 CSV、XLS 和 XLSX 数据文件。".into()),
-    };
-    if columns.is_empty() {
-        return Err("数据文件没有可用列。".into());
+        _ => Err("仅支持 CSV、XLS 和 XLSX 数据文件。".into()),
     }
-    Ok(TableInfo {
-        columns,
-        count,
-        samples: groups.samples,
-    })
 }
 
-fn resolve_archive_source(
+fn visit_source_table(
     path: &Path,
     load_track: bool,
-) -> Result<(Option<NamedTempFile>, Option<TrackDataset>, Option<String>), String> {
-    let ext = path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    if ext != "zip" {
+    visit: impl FnMut(&[ColumnInfo], &dyn Fn(usize) -> Option<f64>, Option<&str>),
+) -> Result<(TableInfo, Option<TrackDataset>, Option<String>), String> {
+    if !is_zip_path(path) {
+        let info = visit_table(path, visit)?;
         let (track, warning) = if load_track {
             find_sibling_track(path)
         } else {
             (None, None)
         };
-        return Ok((None, track, warning));
+        return Ok((info, track, warning));
     }
     let file = File::open(path).map_err(|e| format!("无法打开 ZIP 归档：{e}"))?;
     let mut archive = ZipArchive::new(file).map_err(|e| format!("无法解析 ZIP 归档：{e}"))?;
-    let mut raw_index: Option<usize> = None;
-    let mut fallback_csv_index: Option<usize> = None;
-    let mut track_index: Option<usize> = None;
-    for idx in 0..archive.len() {
-        let entry = archive.by_index(idx).map_err(|e| format!("读取 ZIP 条目失败：{e}"))?;
-        if entry.is_dir() {
-            continue;
-        }
-        let lower = entry.name().replace('\\', "/").to_ascii_lowercase();
-        let base = lower.rsplit('/').next().unwrap_or(&lower);
-        if base == "raw.csv" {
-            raw_index = Some(idx);
-        } else if base == "track.csv" {
-            track_index = Some(idx);
-        } else if base.ends_with(".csv")
-            && !matches!(base, "summary.csv" | "sample_results.csv")
-            && !lower.contains("/raw_csv/")
-            && fallback_csv_index.is_none()
-        {
-            fallback_csv_index = Some(idx);
-        }
-    }
-    let chosen_raw = raw_index.or(fallback_csv_index).ok_or("ZIP 归档中未找到 raw.csv 或原始采样 CSV 文件。")?;
-    let mut temp_raw = NamedTempFile::with_suffix(".csv").map_err(|e| format!("无法创建临时 CSV：{e}"))?;
-    {
-        let mut entry = archive.by_index(chosen_raw).map_err(|e| format!("读取 ZIP raw.csv 失败：{e}"))?;
-        std::io::copy(&mut entry, &mut temp_raw).map_err(|e| format!("解压 ZIP raw.csv 失败：{e}"))?;
-    }
+    let (raw_idx, track_idx) = select_zip_entries(&mut archive)?;
+    let info = {
+        let entry = archive
+            .by_index(raw_idx)
+            .map_err(|e| format!("读取 ZIP raw.csv 失败：{e}"))?;
+        visit_csv_reader(BoundedReader::new(entry, MAX_ZIP_RAW_CSV_BYTES), visit)?
+    };
     let (track, warning) = if load_track {
-        if let Some(idx) = track_index {
-            let entry = archive.by_index(idx).map_err(|e| format!("读取 ZIP track.csv 失败：{e}"))?;
-            let mut buf = Vec::new();
-            let mut reader = entry;
-            reader.read_to_end(&mut buf).map_err(|e| format!("解压 ZIP track.csv 失败：{e}"))?;
-            match load_track_from_reader(std::io::Cursor::new(buf), "track.csv".into()) {
+        if let Some(idx) = track_idx {
+            let entry = archive
+                .by_index(idx)
+                .map_err(|e| format!("读取 ZIP track.csv 失败：{e}"))?;
+            match load_track_from_reader(
+                BoundedReader::new(entry, MAX_ZIP_TRACK_CSV_BYTES),
+                "track.csv".into(),
+            ) {
                 Ok(parsed) => (Some(parsed), None),
                 Err(err) => (None, Some(format!("归档内 track.csv 解析失败：{err}"))),
             }
@@ -186,7 +266,7 @@ fn resolve_archive_source(
     } else {
         (None, None)
     };
-    Ok((Some(temp_raw), track, warning))
+    Ok((info, track, warning))
 }
 
 fn find_sibling_track(path: &Path) -> (Option<TrackDataset>, Option<String>) {
@@ -215,13 +295,15 @@ fn find_sibling_track(path: &Path) -> (Option<TrackDataset>, Option<String>) {
 
 pub fn inspect(path: &str) -> Result<FileInspection, String> {
     let original_path = Path::new(path);
-    let (temp_raw, _, _) = resolve_archive_source(original_path, false)?;
-    let path = temp_raw.as_ref().map(|f| f.path()).unwrap_or(original_path);
-    let TableInfo {
-        columns,
-        count,
-        samples,
-    } = visit_table(path, |_, _, _| {})?;
+    let (
+        TableInfo {
+            columns,
+            count,
+            samples,
+        },
+        _,
+        _,
+    ) = visit_source_table(original_path, false, |_, _, _| {})?;
     let suggested_signal_column = find_column(
         &columns,
         &[
@@ -281,22 +363,25 @@ pub fn load_with_track(
         return Err("时间列和信号列不能相同。".into());
     }
     let original_path = Path::new(&request.path);
-    let (temp_raw, track, track_load_warning) = resolve_archive_source(original_path, true)?;
-    let path = temp_raw.as_ref().map(|f| f.path()).unwrap_or(original_path);
     let mut signal = Vec::new();
     let mut time = request.time_column_index.map(|_| Vec::new());
     let mut ts_cols: Option<(Option<usize>, Option<usize>, Option<usize>)> = None;
-    let mut extracted_ts = Vec::new();
-    let mut valid_ts_all = true;
+    let mut extracted_ts: Vec<Option<f64>> = Vec::new();
+    let mut any_ts = false;
+    let mut missing_timestamp_rows = 0;
     let mut extracted_loops: Vec<Option<i64>> = Vec::new();
     let mut any_loop = false;
     let mut dropped_rows = 0;
     let selected_key = request.sample_key.as_deref();
-    let TableInfo {
-        columns,
-        mut samples,
-        ..
-    } = visit_table(path, |cols, cell, sample_key| {
+    let (
+        TableInfo {
+            columns,
+            mut samples,
+            ..
+        },
+        track,
+        track_load_warning,
+    ) = visit_source_table(original_path, true, |cols, cell, sample_key| {
         if selected_key.is_some() && selected_key != sample_key {
             return;
         }
@@ -321,15 +406,21 @@ pub fn load_with_track(
             let ts = ts_ms_col
                 .and_then(cell)
                 .or_else(|| ts_sec_col.and_then(cell).map(|v| v * 1000.0));
-            if let Some(t) = ts {
-                extracted_ts.push(t);
+            if ts.is_some() {
+                any_ts = true;
             } else {
-                valid_ts_all = false;
+                missing_timestamp_rows += 1;
             }
+            extracted_ts.push(ts);
         }
         if let Some(col) = loop_col {
             let loop_val = cell(col)
-                .filter(|v| v.is_finite() && *v >= 0.0 && v.fract() == 0.0)
+                .filter(|v| {
+                    v.is_finite()
+                        && *v >= 0.0
+                        && *v <= 9_007_199_254_740_991.0
+                        && v.fract() == 0.0
+                })
                 .map(|v| v as i64);
             if loop_val.is_some() {
                 any_loop = true;
@@ -337,11 +428,9 @@ pub fn load_with_track(
             extracted_loops.push(loop_val);
         }
     })?;
-    let detection_timestamps_ms = if valid_ts_all && extracted_ts.len() == signal.len() && !extracted_ts.is_empty() {
-        Some(Arc::new(extracted_ts))
-    } else {
-        None
-    };
+    let detection_timestamps_ms =
+        (any_ts && extracted_ts.len() == signal.len()).then(|| Arc::new(extracted_ts));
+    let missing_timestamp_rows = if any_ts { missing_timestamp_rows } else { 0 };
     let loop_indices = (any_loop && extracted_loops.len() == signal.len())
         .then(|| Arc::new(extracted_loops));
     let sample = match selected_key {
@@ -384,6 +473,7 @@ pub fn load_with_track(
             signal: Arc::new(signal),
             time: time.map(Arc::new),
             detection_timestamps_ms,
+            missing_timestamp_rows,
             loop_indices,
             track_load_warning,
             dropped_rows,
@@ -583,7 +673,11 @@ mod tests {
             1,
         )
         .unwrap();
-        assert_eq!(dataset.detection_timestamps_ms.as_deref(), Some(&vec![105000.0, 106000.0]));
+        assert_eq!(
+            dataset.detection_timestamps_ms.as_deref(),
+            Some(&vec![Some(105000.0), Some(106000.0)])
+        );
+        assert_eq!(dataset.missing_timestamp_rows, 0);
         assert_eq!(track.expect("track paired").points.len(), 2);
         assert!(dataset.track_load_warning.is_none());
     }
@@ -613,5 +707,69 @@ mod tests {
         assert!(dataset.track_load_warning.as_deref().is_some_and(|w| w.contains("track.csv")));
         assert!(dataset.has_underway_loops());
         assert_eq!(dataset.loop_indices.as_deref(), Some(&vec![Some(1), Some(2)]));
+    }
+
+    #[test]
+    fn handles_bom_missing_timestamps_zip_priority_and_loop_index_bounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let csv_path = dir.path().join("bom.csv");
+        std::fs::write(
+            &csv_path,
+            "\u{feff}absorbance,received_at_ms,loop_index\n0.1,1000,1\n0.2,,9007199254740992\n0.3,3000,2\n",
+        )
+        .unwrap();
+        let inspection = inspect(&csv_path.to_string_lossy()).unwrap();
+        assert_eq!(inspection.columns[0].name, "absorbance");
+        let (dataset, _, _) = load_with_track(
+            &LoadDataRequest {
+                path: csv_path.to_string_lossy().into_owned(),
+                data_column_index: 0,
+                time_column_index: None,
+                sample_key: None,
+            },
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            dataset.detection_timestamps_ms.as_deref(),
+            Some(&vec![Some(1000.0), None, Some(3000.0)])
+        );
+        assert_eq!(dataset.missing_timestamp_rows, 1);
+        assert_eq!(dataset.loop_indices.as_deref(), Some(&vec![Some(1), None, Some(2)]));
+
+        let zip_file = NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut writer = zip::ZipWriter::new(zip_file.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("__MACOSX/._raw.csv", opts).unwrap();
+            writer.write_all(b"garbage\n").unwrap();
+            writer.start_file("raw_csv/ignored.csv", opts).unwrap();
+            writer.write_all(b"absorbance\n9.9\n").unwrap();
+            writer.start_file("nested/deep/raw.csv", opts).unwrap();
+            writer.write_all(b"absorbance\n8.8\n").unwrap();
+            writer.start_file("shallow/raw.csv", opts).unwrap();
+            writer.write_all(b"absorbance\n1.5\n").unwrap();
+            writer.start_file("nested/deep/track.csv", opts).unwrap();
+            writer
+                .write_all(b"received_at_ms,wgs84_lat,wgs84_lng,valid\n1000,31.0,121.0,true\n")
+                .unwrap();
+            writer.start_file("track.csv", opts).unwrap();
+            writer
+                .write_all(b"received_at_ms,wgs84_lat,wgs84_lng,valid\n2000,30.0,120.0,true\n")
+                .unwrap();
+            writer.finish().unwrap();
+        }
+        let (zip_ds, _, zip_track) = load_with_track(
+            &LoadDataRequest {
+                path: zip_file.path().to_string_lossy().into_owned(),
+                data_column_index: 0,
+                time_column_index: None,
+                sample_key: None,
+            },
+            2,
+        )
+        .unwrap();
+        assert_eq!(zip_ds.signal.as_slice(), &[1.5]);
+        assert_eq!(zip_track.unwrap().points[0].wgs84_lat, Some(30.0));
     }
 }

@@ -50,6 +50,66 @@ export function buildUnderwayCurvePayload(
   };
 }
 
+export function summarizeUnderwayBatch(
+  measurements: AnalysisResponse["dropletMeasurements"],
+  associations: NonNullable<AnalysisResponse["underwayAssociations"]>,
+  curve: SaveUnderwayCurve | null,
+  includeUnlocated: boolean,
+): {
+  targetCount: number;
+  locatedCount: number;
+  totalCount: number;
+  outOfRangeCount: number;
+  negativeCount: number;
+  notices: string[];
+} {
+  const assocMap = new Map(associations.map((item) => [item.measurementNumber, item]));
+  let locatedCount = 0;
+  let targetCount = 0;
+  let outOfRangeCount = 0;
+  let negativeCount = 0;
+
+  for (const m of measurements) {
+    const assoc = assocMap.get(m.number);
+    const hasCoords = assoc?.wgs84Lat != null && assoc?.wgs84Lng != null;
+    if (hasCoords) locatedCount += 1;
+    if (!hasCoords && !includeUnlocated) continue;
+    targetCount += 1;
+    if (curve && Number.isFinite(curve.slope) && curve.slope !== 0 && Number.isFinite(curve.intercept)) {
+      const value = (m.correctedSignal - curve.intercept) / curve.slope;
+      if (Number.isFinite(value)) {
+        if (
+          curve.minConcentration != null
+          && curve.maxConcentration != null
+          && Number.isFinite(curve.minConcentration)
+          && Number.isFinite(curve.maxConcentration)
+        ) {
+          const low = Math.min(curve.minConcentration, curve.maxConcentration);
+          const high = Math.max(curve.minConcentration, curve.maxConcentration);
+          if (value < low || value > high) outOfRangeCount += 1;
+        }
+        if (value < 0) negativeCount += 1;
+      }
+    }
+  }
+
+  const notices: string[] = [...(curve?.baseNotices ?? [])];
+  if (outOfRangeCount > 0) {
+    notices.push(`有 ${outOfRangeCount} 个待保存高平台反算浓度超出标定范围`);
+  }
+  if (negativeCount > 0) {
+    notices.push(`有 ${negativeCount} 个待保存高平台反算浓度为负值`);
+  }
+  return {
+    targetCount,
+    locatedCount,
+    totalCount: measurements.length,
+    outOfRangeCount,
+    negativeCount,
+    notices,
+  };
+}
+
 export function SaveSampleDialog({ summary, result, manualCoordinates, curves, onClose, onSaved }: Props) {
   const sample = summary.sample;
   const underwayAssociations = result.underwayAssociations ?? [];
@@ -66,6 +126,7 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
   const [unit, setUnit] = useState("");
   const [saving, setSaving] = useState(false);
   const [replaceExisting, setReplaceExisting] = useState(false);
+  const [conflictDetected, setConflictDetected] = useState(false);
   const [error, setError] = useState("");
   const nameField = useRef<HTMLInputElement>(null);
   const curve = curves.find(item => item.id === source);
@@ -89,8 +150,16 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
     else concentrationError = "请输入有限的非负浓度。";
   }
 
+  const batchSummary = summarizeUnderwayBatch(
+    result.dropletMeasurements,
+    underwayAssociations,
+    underwayCurve,
+    includeUnlocated,
+  );
+  const displayedNotices = batchUnderway ? batchSummary.notices : (concentration?.notices ?? []);
+
   const canSave = batchUnderway
-    ? !!name.trim() && (!source || (!!underwayCurve && !!concentrationUnit && !concentrationError)) && (locatedAssociations.length > 0 || includeUnlocated)
+    ? !!name.trim() && (!source || (!!underwayCurve && !!concentrationUnit && !concentrationError)) && batchSummary.targetCount > 0
     : !!name.trim() && (!source || (!!concentration && !!concentrationUnit));
   const save = async () => {
     if (!canSave || saving) return;
@@ -107,6 +176,7 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
           includeUnlocated,
         });
         if (records.length === 0 && !replaceExisting) {
+          setConflictDetected(true);
           setReplaceExisting(true);
           return;
         }
@@ -115,7 +185,10 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
       }
       const saved = await saveSamplingRecord({ resultId: result.resultId, name, analyte, concentration, manualCoordinates, replaceExisting });
       if (saved) onSaved(saved);
-      else setReplaceExisting(true);
+      else {
+        setConflictDetected(true);
+        setReplaceExisting(true);
+      }
     } catch (cause) { setError(errorMessage(cause)); }
     finally { setSaving(false); }
   };
@@ -125,7 +198,14 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
       onMouseDown={event => event.stopPropagation()} onKeyDown={event => { if (event.key === "Escape" && !saving) onClose(); }}>
       <div className="dialog-heading">
         <span className="dialog-icon"><MapPin size={20} aria-hidden="true" /></span>
-        <div><h2 id="save-sample-title">保存采样数据</h2><p>{batchUnderway ? `走航逐高平台保存：已定位 ${locatedAssociations.length} / ${underwayAssociations.length} 个高平台` : positionLabel(sample, manualCoordinates)}</p></div>
+        <div>
+          <h2 id="save-sample-title">保存采样数据</h2>
+          <p>
+            {batchUnderway
+              ? `走航逐高平台保存：已定位 ${batchSummary.locatedCount} / ${batchSummary.totalCount}，本次将保存 ${batchSummary.targetCount} 点`
+              : positionLabel(sample, manualCoordinates)}
+          </p>
+        </div>
         <button className="icon-button" type="button" aria-label="关闭保存采样" disabled={saving} onClick={onClose}><X size={18} /></button>
       </div>
       <form onSubmit={event => { event.preventDefault(); void save(); }}>
@@ -137,9 +217,14 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
                 <select value={batchUnderway ? "underway" : "single"} onChange={event => {
                   const nextUnderway = event.target.value === "underway";
                   setBatchUnderway(nextUnderway);
+                  setReplaceExisting(false);
+                  setConflictDetected(false);
+                  setError("");
                   if (nextUnderway && source === "manual") setSource("");
                 }}>
-                  <option value="underway">按走航高平台逐点保存（1 个高平台 = 1 个采样点，共 {result.dropletMeasurements.length} 点）</option>
+                  <option value="underway">
+                    按走航高平台逐点保存（1 个高平台 = 1 个采样点，预计保存 {batchSummary.targetCount} / {batchSummary.totalCount} 点）
+                  </option>
                   <option value="single">仅保存为单个汇总样本点</option>
                 </select>
               </label>
@@ -161,8 +246,15 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
             )}
             {batchUnderway && (
               <label className="checkbox-row">
-                <input type="checkbox" checked={replaceExisting} onChange={event => setReplaceExisting(event.target.checked)} />
-                若采样库中已存在同序号点位则覆盖更新
+                <input
+                  type="checkbox"
+                  checked={replaceExisting}
+                  onChange={event => {
+                    setReplaceExisting(event.target.checked);
+                    if (!event.target.checked) setConflictDetected(false);
+                  }}
+                />
+                若采样库中已存在该任务走航点位则整体替换
               </label>
             )}
             {!batchUnderway && source === "manual" && <label className="field-stack"><span>浓度</span>
@@ -173,14 +265,33 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
             </label>}
             {!batchUnderway && curve && concentration && <output className="sample-reading">{Number(concentration.value.toPrecision(6))} {concentrationUnit}</output>}
           </fieldset>
-          {concentration?.notices.map(notice => <p className="sample-notice" key={notice}>{notice}</p>)}
-          {replaceExisting && <p className="sample-notice" role="status">该样本已在采样库中。确认后将更新原记录。</p>}
+          {batchUnderway && locatedAssociations.length === 0 && !includeUnlocated && (
+            <p className="sample-notice" role="status">
+              当前没有成功匹配坐标的高平台点位；请载入对应 GNSS 轨迹、调整延迟参数，或勾选“包含未匹配坐标的高平台点位”后再保存。
+            </p>
+          )}
+          {displayedNotices.map(notice => <p className="sample-notice" key={notice}>{notice}</p>)}
+          {conflictDetected && (
+            <p className="sample-notice" role="status">
+              {batchUnderway
+                ? "采样库中已存在该走航任务的点位。确认后将整体替换该任务的旧走航点位。"
+                : "该样本已在采样库中。确认后将更新原记录。"}
+            </p>
+          )}
           {(error || concentrationError) && <p className="field-error" role="alert">{error || concentrationError}</p>}
         </div>
         <div className="dialog-actions">
           <button className="button secondary" type="button" onClick={onClose} disabled={saving}>取消</button>
           <button className="button primary" type="submit" disabled={!canSave || saving}>
-            {saving ? "保存中…" : replaceExisting ? "更新采样记录" : "保存到采样库"}
+            {saving
+              ? "保存中…"
+              : batchUnderway
+                ? replaceExisting
+                  ? `替换保存 (${batchSummary.targetCount} 点)`
+                  : `保存到采样库 (${batchSummary.targetCount} 点)`
+                : replaceExisting
+                  ? "更新采样记录"
+                  : "保存到采样库"}
           </button>
         </div>
       </form>

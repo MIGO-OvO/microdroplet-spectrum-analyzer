@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -158,8 +159,8 @@ fn connect(path: &Path) -> Result<Connection, String> {
     Ok(conn)
 }
 
-fn source_key(source: &SampleSource) -> serde_json::Value {
-    let base = match &source.metadata {
+fn base_source_key(source: &SampleSource) -> serde_json::Value {
+    match &source.metadata {
         Some(metadata) if metadata.mission_id.is_some() && metadata.sample_id.is_some() => {
             serde_json::json!(["mission", metadata.mission_id, metadata.sample_id])
         }
@@ -168,12 +169,22 @@ fn source_key(source: &SampleSource) -> serde_json::Value {
             source.path,
             metadata.as_ref().and_then(|value| value.sample_id.as_ref())
         ]),
-    };
+    }
+}
+
+fn source_key(source: &SampleSource) -> serde_json::Value {
+    let base = base_source_key(source);
     if let Some(plateau) = source.underway_plateau_number {
         serde_json::json!(["underway", base, plateau])
     } else {
         base
     }
+}
+
+fn underway_key_prefix(source: &SampleSource) -> Option<String> {
+    source
+        .underway_plateau_number
+        .map(|_| format!(r#"["underway",{},"#, base_source_key(source)))
 }
 
 fn save_at(
@@ -238,7 +249,9 @@ pub fn build_underway_detail(
     mut source: SampleSource,
     plateau_number: usize,
     lat_lng: Option<(f64, f64)>,
+    position_source: Option<&str>,
     simulated: bool,
+    point_count: usize,
     corrected_signal: f64,
     concentration: Option<Concentration>,
     parameters: AnalysisRequest,
@@ -255,13 +268,15 @@ pub fn build_underway_detail(
         {
             warnings.push(format!("原采集窗口状态：{orig}"));
         }
-        meta.outcome = Some("succeeded".to_owned());
     } else {
         meta.latitude = None;
         meta.longitude = None;
         meta.invalid_position = true;
     }
-    meta.simulated = simulated;
+    if let Some(src) = position_source {
+        meta.position_source = Some(src.to_owned());
+    }
+    meta.simulated |= simulated;
     source.metadata = Some(meta);
     SampleDetails {
         name,
@@ -271,7 +286,7 @@ pub fn build_underway_detail(
         manual_coordinates: None,
         response: Some(corrected_signal),
         detection_count: 1,
-        point_count: 1,
+        point_count: point_count.max(1),
         parameters,
         warnings,
     }
@@ -282,11 +297,58 @@ pub fn save_batch_at(
     batch: Vec<SampleDetails>,
     replace: bool,
 ) -> Result<Vec<SamplingRecord>, String> {
+    if batch.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut conn = connect(path)?;
     let tx = conn.transaction().map_err(database_error)?;
+    let mut underway_prefixes: HashSet<String> = HashSet::new();
+    let mut exact_keys: Vec<String> = Vec::with_capacity(batch.len());
+    for details in &batch {
+        if let Some(prefix) = underway_key_prefix(&details.source) {
+            underway_prefixes.insert(prefix);
+        }
+        exact_keys.push(source_key(&details.source).to_string());
+    }
+    if !replace {
+        for prefix in &underway_prefixes {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sampling_records WHERE substr(source_key, 1, length(?1)) = ?1 LIMIT 1",
+                    params![prefix],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(database_error)?;
+            if exists.is_some() {
+                return Ok(Vec::new());
+            }
+        }
+        for key in &exact_keys {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM sampling_records WHERE source_key = ?1 LIMIT 1",
+                    params![key],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(database_error)?;
+            if exists.is_some() {
+                return Ok(Vec::new());
+            }
+        }
+    } else {
+        for prefix in &underway_prefixes {
+            tx.execute(
+                "DELETE FROM sampling_records WHERE substr(source_key, 1, length(?1)) = ?1",
+                params![prefix],
+            )
+            .map_err(database_error)?;
+        }
+    }
+
     let mut saved = Vec::new();
-    for details in batch {
-        let key = source_key(&details.source);
+    for (details, key) in batch.into_iter().zip(exact_keys) {
         let data = serde_json::to_string(&details).map_err(database_error)?;
         let row = tx
             .query_row(
@@ -294,7 +356,7 @@ pub fn save_batch_at(
                  VALUES (?1, strftime('%Y-%m-%dT%H:%M:%fZ', 'now'), ?2)
                  ON CONFLICT(source_key) DO UPDATE SET saved_at=excluded.saved_at, details=excluded.details WHERE ?3
                  RETURNING id, saved_at",
-                params![key.to_string(), data, replace],
+                params![key, data, replace],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
@@ -431,7 +493,9 @@ mod tests {
             base_source.clone(),
             1,
             Some((30.001, 120.001)),
+            Some("track_interpolated"),
             false,
+            150,
             0.35,
             None,
             AnalysisRequest::default(),
@@ -440,10 +504,12 @@ mod tests {
         let d2 = build_underway_detail(
             "走航-#2".into(),
             "COD".into(),
-            base_source,
+            base_source.clone(),
             2,
             Some((30.002, 120.002)),
+            Some("track_exact"),
             false,
+            160,
             0.55,
             None,
             AnalysisRequest::default(),
@@ -459,10 +525,65 @@ mod tests {
             .collect();
         assert!(lats.contains(&Some(30.001)));
         assert!(lats.contains(&Some(30.002)));
+
+        // Partial conflict with replace = false must reject the whole batch cleanly
+        let d2_mod = build_underway_detail(
+            "走航-#2-新".into(),
+            "COD".into(),
+            base_source.clone(),
+            2,
+            Some((30.009, 120.009)),
+            Some("track_interpolated"),
+            false,
+            155,
+            0.60,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let d3_new = build_underway_detail(
+            "走航-#3".into(),
+            "COD".into(),
+            base_source.clone(),
+            3,
+            Some((30.003, 120.003)),
+            Some("track_interpolated"),
+            false,
+            170,
+            0.65,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let rejected = save_batch_at(&path, vec![d2_mod, d3_new], false).unwrap();
+        assert!(rejected.is_empty());
+        assert_eq!(list_at(&path).unwrap().len(), 2);
+
+        // replace = true deletes stale orphaned tail plateaus from the same mission source
+        let d1_replaced = build_underway_detail(
+            "走航重算-#1".into(),
+            "COD".into(),
+            base_source,
+            1,
+            Some((30.010, 120.010)),
+            Some("track_interpolated"),
+            false,
+            180,
+            0.40,
+            None,
+            AnalysisRequest::default(),
+            Vec::new(),
+        );
+        let replaced = save_batch_at(&path, vec![d1_replaced], true).unwrap();
+        assert_eq!(replaced.len(), 1);
+        let after_replace = list_at(&path).unwrap();
+        assert_eq!(after_replace.len(), 1);
+        assert_eq!(after_replace[0].details.name, "走航重算-#1");
+        assert_eq!(after_replace[0].details.point_count, 180);
     }
 
     #[test]
-    fn build_underway_detail_normalizes_outcome_and_simulated_flag() {
+    fn build_underway_detail_preserves_outcome_and_simulated_truth() {
         let mut source = SampleSource {
             path: "archive.zip".into(),
             file_name: "archive.zip".into(),
@@ -472,7 +593,8 @@ mod tests {
             metadata: Some(SampleMetadata {
                 key: "k1".into(),
                 simulated: true,
-                outcome: Some("cancelled".into()),
+                outcome: Some("failed".into()),
+                position_source: Some("lab_sim".into()),
                 ..SampleMetadata::default()
             }),
         };
@@ -482,30 +604,40 @@ mod tests {
             source.clone(),
             1,
             Some((30.1, 120.2)),
+            Some("track_interpolated"),
             false,
+            210,
             0.33,
             None,
             AnalysisRequest::default(),
             Vec::new(),
         );
         let meta = detail.source.metadata.unwrap();
-        assert!(!meta.simulated);
-        assert_eq!(meta.outcome.as_deref(), Some("succeeded"));
-        assert!(detail.warnings.iter().any(|w| w.contains("cancelled")));
+        assert!(meta.simulated);
+        assert_eq!(meta.outcome.as_deref(), Some("failed"));
+        assert_eq!(meta.position_source.as_deref(), Some("track_interpolated"));
+        assert_eq!(detail.point_count, 210);
+        assert!(detail.warnings.iter().any(|w| w.contains("failed")));
 
-        source.metadata.as_mut().unwrap().outcome = Some("running".into());
+        source.metadata.as_mut().unwrap().simulated = false;
+        source.metadata.as_mut().unwrap().outcome = Some("cancelled".into());
         let unlocated = build_underway_detail(
             "run-#2".into(),
             "COD".into(),
             source,
             2,
             None,
+            Some("track_unlocated"),
             true,
+            195,
             0.25,
             None,
             AnalysisRequest::default(),
             Vec::new(),
         );
-        assert!(unlocated.source.metadata.unwrap().simulated);
+        let unlocated_meta = unlocated.source.metadata.unwrap();
+        assert!(unlocated_meta.simulated);
+        assert_eq!(unlocated_meta.outcome.as_deref(), Some("cancelled"));
+        assert!(unlocated_meta.invalid_position);
     }
 }

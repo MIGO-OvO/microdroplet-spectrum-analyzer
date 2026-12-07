@@ -32,6 +32,6 @@ npm run tauri -- build --bundles nsis
 
 ## 验证
 
-- Rust 72 项单元测试通过；3 项手动性能基准未运行。
+- Rust 75 项单元测试通过；3 项手动性能基准未运行。
 - 前端 10 个测试文件共 96 项测试通过；TypeScript 与 Vite 生产构建通过。
 - 需结合现场实测任务 `.zip`、航线 `track.csv` 与桌面图形窗口复核地图导出视觉对齐。

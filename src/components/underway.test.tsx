@@ -2,13 +2,13 @@ import { describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 
 import { ResultsTable } from "./ResultsTable";
-import { SaveSampleDialog, buildUnderwayCurvePayload } from "./SaveSampleDialog";
+import { SaveSampleDialog, buildUnderwayCurvePayload, summarizeUnderwayBatch } from "./SaveSampleDialog";
 import { SampleMap } from "./SampleMap";
-import { UnderwaySettingsDialog } from "./UnderwaySettingsDialog";
+import { UnderwaySettingsDialog, validateUnderwayForm } from "./UnderwaySettingsDialog";
 import { SAMPLE_DROPLET_RESULT, SAMPLE_SUMMARY } from "../lib/sample";
 import { surfaceEligible } from "../lib/sampling";
 import { buildMapLayers } from "../lib/sample-surface";
-import * as bridge from "../lib/bridge";
+import { layoutPointLabels, renderScientificMapSvg } from "../lib/map-export";
 import type { AnalysisResponse, SamplingRecord } from "../types";
 import { DEFAULT_REQUEST } from "../types";
 import type { CalibrationCurve } from "../lib/calibration";
@@ -76,7 +76,7 @@ describe("underway sampling desktop views", () => {
     expect(html).toContain("GPS丢失");
   });
 
-  it("renders per-plateau batch save mode in SaveSampleDialog when underway associations exist", () => {
+  it("renders per-plateau batch save mode and validates underway batch & form rules", () => {
     const html = renderToStaticMarkup(
       <SaveSampleDialog
         summary={{ ...SAMPLE_SUMMARY, trackSummary: assocResult.trackSummary }}
@@ -90,7 +90,35 @@ describe("underway sampling desktop views", () => {
     expect(html).toContain("按走航高平台逐点保存（1 个高平台 = 1 个采样点");
     expect(html).toContain("走航点位名称前缀");
     expect(html).toContain("包含未匹配坐标的高平台点位");
-    expect(vi.mocked(bridge.saveUnderwaySamples)).toBeDefined();
+    expect(html).toContain("若采样库中已存在该任务走航点位则整体替换");
+
+    expect(validateUnderwayForm("", "5", "5").valid).toBe(false);
+    expect(validateUnderwayForm("2", "3", "0").valid).toBe(false);
+    expect(validateUnderwayForm("2", "3", "3601").valid).toBe(false);
+    expect(validateUnderwayForm("2", "3", "0.05").valid).toBe(true);
+
+    const summaryOnlyLocated = summarizeUnderwayBatch(
+      assocResult.dropletMeasurements,
+      assocResult.underwayAssociations ?? [],
+      {
+        id: "c1",
+        name: "curve",
+        updatedAt: "2026-12-04T00:00:00Z",
+        slope: 2.0,
+        intercept: 1.0,
+        unit: "mg/L",
+        minConcentration: 0.1,
+        maxConcentration: 0.5,
+        baseNotices: ["仅作快速参考"],
+      },
+      false,
+    );
+    expect(summaryOnlyLocated.locatedCount).toBe(1);
+    expect(summaryOnlyLocated.targetCount).toBe(1);
+    expect(summaryOnlyLocated.negativeCount).toBe(1);
+    expect(summaryOnlyLocated.outOfRangeCount).toBe(1);
+    expect(summaryOnlyLocated.notices.some(n => n.includes("超出标定范围"))).toBe(true);
+    expect(summaryOnlyLocated.notices.some(n => n.includes("负值"))).toBe(true);
   });
 
   it("builds underway curve payload with concentration bounds and cross-definition notices", () => {
@@ -113,33 +141,34 @@ describe("underway sampling desktop views", () => {
     expect(underwayCurve.baseNotices?.some(n => n.includes("快速参考"))).toBe(true);
   });
 
-  it("treats saved underway plateau records with non-failed original outcomes as surfaceEligible", () => {
-    const underwayRecord: SamplingRecord = {
-      id: 1,
+  it("applies explicit outcome allowlist for surfaceEligible and flags excluded points", async () => {
+    const makeRecord = (id: number, overrides: Partial<NonNullable<SamplingRecord["source"]["metadata"]>>, plateau?: number): SamplingRecord => ({
+      id,
       savedAt: "2026-12-04T00:00:00Z",
-      name: "走航-#1",
+      name: `P-${id}`,
       analyte: "COD",
-      concentration: { value: 2.0, unit: "mg/L", curve: null, notices: [] },
+      concentration: { value: 1.5 + id * 0.2, unit: "mg/L", curve: null, notices: [] },
       manualCoordinates: null,
       source: {
         path: "m.zip",
         fileName: "m.zip",
         signalColumn: 4,
         timeColumn: 1,
-        underwayPlateauNumber: 1,
+        underwayPlateauNumber: plateau,
         metadata: {
-          key: "k1",
-          sampleId: "s1",
+          key: `k${id}`,
+          sampleId: `s${id}`,
           missionId: "m1",
           sampleName: "survey",
           startedAt: null,
-          latitude: 30.1,
-          longitude: 120.2,
+          latitude: 30.1 + id * 0.0001,
+          longitude: 120.2 + id * 0.0001,
           positionSource: "gps",
           simulated: false,
-          outcome: "cancelled",
+          outcome: "succeeded",
           invalidPosition: false,
           rowCount: 100,
+          ...overrides,
         },
       },
       response: 0.4,
@@ -147,18 +176,54 @@ describe("underway sampling desktop views", () => {
       pointCount: 1,
       parameters: DEFAULT_REQUEST,
       warnings: [],
-    };
-    expect(surfaceEligible(underwayRecord)).toBe(true);
-    expect(surfaceEligible({
-      ...underwayRecord,
-      source: {
-        ...underwayRecord.source,
-        metadata: { ...underwayRecord.source.metadata!, outcome: "failed" },
-      },
-    })).toBe(false);
+    });
+
+    expect(surfaceEligible(makeRecord(1, { outcome: "cancelled" }, 1))).toBe(true);
+    expect(surfaceEligible(makeRecord(1, { outcome: "running" }, 1))).toBe(true);
+    expect(surfaceEligible(makeRecord(1, { outcome: "stopped" }, 1))).toBe(true);
+    expect(surfaceEligible(makeRecord(1, { outcome: "failed" }, 1))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "aborted" }, 1))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "interrupted" }, 1))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "error" }, 1))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "running" }))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { simulated: true }, 1))).toBe(false);
+
+    const eligibleRec = makeRecord(1, { outcome: "succeeded" }, 1);
+    const failedRec = makeRecord(2, { outcome: "failed" }, 2);
+    const simRec = makeRecord(3, { simulated: true }, 3);
+    const layers = buildMapLayers([eligibleRec, failedRec, simRec], { polygon: [] });
+    expect(layers.points.find(p => p.id === 1)?.excludedFromSurface).toBe(false);
+    expect(layers.points.find(p => p.id === 2)?.excludedFromSurface).toBe(true);
+    expect(layers.points.find(p => p.id === 3)?.simulated).toBe(true);
+
+    const svg = await renderScientificMapSvg({
+      layers,
+      mode: "points",
+      ppi: 600,
+      format: "svg",
+      includeSatellite: false,
+      includeContours: false,
+      showValues: false,
+    });
+    expect(svg).toContain("参与计算实测点 n=1");
+    expect(svg).toContain("◆ 模拟(1)");
+    expect(svg).toContain("⊗ 未参与(1)");
+
+    const avoided = layoutPointLabels(
+      [{ id: 1, x: 100, y: 100, text: "1.50", width: 50, height: 24 }],
+      { left: 0, top: 0, right: 300, bottom: 300 },
+      8,
+      5,
+      [{ x: 105, y: 65, width: 80, height: 40 }],
+    );
+    expect(avoided).toHaveLength(1);
+    const lbl = avoided[0];
+    const overlapObsX = Math.max(0, Math.min(lbl.boxX + lbl.width, 185) - Math.max(lbl.boxX, 105));
+    const overlapObsY = Math.max(0, Math.min(lbl.boxY + lbl.height, 105) - Math.max(lbl.boxY, 65));
+    expect(overlapObsX * overlapObsY).toBe(0);
   });
 
-  it("renders focusable keyboard-accessible canvas on SampleMap", () => {
+  it("renders focusable keyboard-accessible map container with live region on SampleMap", () => {
     const layers = buildMapLayers([], { polygon: [] });
     const html = renderToStaticMarkup(
       <SampleMap
@@ -180,6 +245,7 @@ describe("underway sampling desktop views", () => {
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('role="application"');
     expect(html).toContain('aria-label="采样点与水体扩散图层"');
+    expect(html).toContain('aria-live="polite"');
   });
 
   it("renders persistent tau1/tau2 fields and track status in UnderwaySettingsDialog", () => {

@@ -190,6 +190,7 @@ export default function App() {
         const nextResult = await runAnalysis(currentRequest);
         if (sequence !== analysisSequence.current) return;
         setResult(nextResult);
+        setStandaloneTrack(nextResult.trackSummary ?? null);
         setDirty(false);
         setStatus(completionStatus(nextResult));
         const origin = recordOrigin.current;
@@ -227,6 +228,7 @@ export default function App() {
       summaryRef.current = loaded;
       setRequest(nextRequest);
       setSummary(loaded);
+      setStandaloneTrack(loaded.trackSummary ?? null);
       setResult(null);
       setDatasetKey((key) => key + 1);
       setPendingFile(null);
@@ -554,7 +556,7 @@ export default function App() {
           <strong>{summary ? (summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置") : "走航延迟与轨迹"}</strong>
           <span>
             {summary
-              ? `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${summary.trackSummary ? ` · 轨迹 ${summary.trackSummary.validPointCount}/${summary.trackSummary.pointCount} 点` : ""}`
+              ? `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${standaloneTrack ? ` · 轨迹 ${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点` : ""}`
               : (standaloneTrack ? `已载入轨迹 ${standaloneTrack.fileName}（${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点）` : "未加载轨迹（支持直接载入 track.csv 或任务 ZIP）")}
           </span>
         </div>
@@ -644,11 +646,10 @@ export default function App() {
         }} />}
       {underwayDialogOpen && (
         <UnderwaySettingsDialog
-          trackSummary={result?.trackSummary ?? summary?.trackSummary ?? standaloneTrack}
+          trackSummary={standaloneTrack}
           onClose={() => setUnderwayDialogOpen(false)}
           onUpdated={(nextTrack, nextResult, savedSettings) => {
             setStandaloneTrack(nextTrack);
-            setSummary((prev) => (prev ? { ...prev, trackSummary: nextTrack } : prev));
             if (nextResult) {
               setResult(nextResult);
             }

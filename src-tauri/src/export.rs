@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::Write,
     path::Path,
@@ -6,11 +7,12 @@ use std::{
 
 use plotters::coord::Shift;
 use plotters::prelude::*;
-use rust_xlsxwriter::Workbook;
+use rust_xlsxwriter::{Format, Workbook};
 
 use crate::models::{
     AnalysisMode, DropletMeasurement, FullAnalysisResult, SegmentKind, StableSegment,
 };
+use crate::underway::DropletGeoAssociation;
 
 /// Export canvas: 12 × 7 in at 300 dpi, the size a journal figure is usually printed at.
 const CHART_WIDTH: u32 = 3600;
@@ -33,10 +35,15 @@ static UNKNOWN_COLOR: RGBColor = RGBColor(182, 114, 22);
 static MEASUREMENT_COLOR: RGBColor = RGBColor(217, 76, 61);
 static DELTA_COLOR: RGBColor = RGBColor(162, 64, 122);
 
-/// Prefer the Windows CJK face so column headers exported in Chinese stay readable.
+/// Prefer a platform-native CJK sans face so column headers exported in Chinese stay readable.
 /// Plotters falls back to the generic sans-serif family when the face is unavailable, so
 /// a machine without it still exports rather than returning a font error.
+#[cfg(target_os = "windows")]
 const CHART_FONT_FAMILY: &str = "Microsoft YaHei";
+#[cfg(target_os = "macos")]
+const CHART_FONT_FAMILY: &str = "PingFang SC";
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
+const CHART_FONT_FAMILY: &str = "Noto Sans CJK SC";
 
 fn chart_font(size: f64) -> FontDesc<'static> {
     (CHART_FONT_FAMILY, size).into_font()
@@ -127,6 +134,25 @@ fn write_optional(
     }
 }
 
+fn write_optional_with_format(
+    worksheet: &mut rust_xlsxwriter::Worksheet,
+    row: u32,
+    column: u16,
+    value: Option<f64>,
+    format: &Format,
+) -> Result<(), String> {
+    match value {
+        Some(number) if number.is_finite() => worksheet
+            .write_number_with_format(row, column, number, format)
+            .map(|_| ())
+            .map_err(excel_error),
+        _ => worksheet
+            .write_string(row, column, MISSING)
+            .map(|_| ())
+            .map_err(excel_error),
+    }
+}
+
 fn write_headers(
     worksheet: &mut rust_xlsxwriter::Worksheet,
     headers: &[&str],
@@ -153,11 +179,16 @@ fn set_widths(worksheet: &mut rust_xlsxwriter::Worksheet, widths: &[f64]) -> Res
 fn export_droplet_results(
     workbook: &mut Workbook,
     measurements: &[DropletMeasurement],
-    associations: &[crate::underway::DropletGeoAssociation],
+    associations: &[DropletGeoAssociation],
 ) -> Result<(), String> {
     let worksheet = workbook.add_worksheet();
     worksheet.set_name("Droplet Results").map_err(excel_error)?;
     let has_underway = !associations.is_empty();
+    let assoc_map: HashMap<usize, &DropletGeoAssociation> = associations
+        .iter()
+        .map(|item| (item.measurement_number, item))
+        .collect();
+    let int_format = Format::new().set_num_format("0");
     let mut headers = vec![
         "液滴 #",
         "中心位置",
@@ -165,10 +196,10 @@ fn export_droplet_results(
         "左低平台电平",
         "右低平台电平",
         "低平台基线（高平台中心）",
-        "Corrected ΔSignal",
-        "Reference Mode",
+        "校正信号 ΔSignal",
+        "基线方式",
         "规则评分（非准确率）",
-        "Quality Flags",
+        "质量标记",
         "高平台 ID",
         "左低平台 ID",
         "右低平台 ID",
@@ -183,6 +214,8 @@ fn export_droplet_results(
             "推算纬度 (WGS84)",
             "推算经度 (WGS84)",
             "轨迹匹配状态",
+            "使用预缓存",
+            "轨迹间隔 (s)",
         ]);
     }
     write_headers(worksheet, &headers)?;
@@ -230,13 +263,35 @@ fn export_droplet_results(
                 .map_err(excel_error)?;
         }
         if has_underway {
-            let assoc = associations
-                .iter()
-                .find(|item| item.measurement_number == measurement.number);
-            write_optional(worksheet, row, 13, assoc.and_then(|a| a.loop_index).map(|v| v as f64))?;
-            write_optional(worksheet, row, 14, assoc.and_then(|a| a.detect_time_ms))?;
-            write_optional(worksheet, row, 15, assoc.and_then(|a| a.tee_mix_time_ms))?;
-            write_optional(worksheet, row, 16, assoc.and_then(|a| a.intake_time_ms))?;
+            let assoc = assoc_map.get(&measurement.number).copied();
+            write_optional_with_format(
+                worksheet,
+                row,
+                13,
+                assoc.and_then(|a| a.loop_index).map(|v| v as f64),
+                &int_format,
+            )?;
+            write_optional_with_format(
+                worksheet,
+                row,
+                14,
+                assoc.and_then(|a| a.detect_time_ms),
+                &int_format,
+            )?;
+            write_optional_with_format(
+                worksheet,
+                row,
+                15,
+                assoc.and_then(|a| a.tee_mix_time_ms),
+                &int_format,
+            )?;
+            write_optional_with_format(
+                worksheet,
+                row,
+                16,
+                assoc.and_then(|a| a.intake_time_ms),
+                &int_format,
+            )?;
             write_optional(worksheet, row, 17, assoc.map(|a| a.total_lag_s))?;
             write_optional(worksheet, row, 18, assoc.and_then(|a| a.wgs84_lat))?;
             write_optional(worksheet, row, 19, assoc.and_then(|a| a.wgs84_lng))?;
@@ -247,13 +302,23 @@ fn export_droplet_results(
                     assoc.map(|a| a.status.zh_label()).unwrap_or("未匹配"),
                 )
                 .map_err(excel_error)?;
+            worksheet
+                .write_string(
+                    row,
+                    21,
+                    assoc
+                        .map(|a| if a.preroll_used { "是" } else { "否" })
+                        .unwrap_or(MISSING),
+                )
+                .map_err(excel_error)?;
+            write_optional(worksheet, row, 22, assoc.and_then(|a| a.track_gap_s))?;
         }
     }
     let mut widths = vec![
         9.0, 14.0, 18.0, 18.0, 18.0, 30.0, 20.0, 16.0, 25.0, 42.0, 14.0, 14.0, 14.0,
     ];
     if has_underway {
-        widths.extend_from_slice(&[12.0, 18.0, 18.0, 18.0, 16.0, 18.0, 18.0, 20.0]);
+        widths.extend_from_slice(&[12.0, 18.0, 18.0, 18.0, 16.0, 18.0, 18.0, 20.0, 12.0, 14.0]);
     }
     set_widths(worksheet, &widths)
 }
@@ -468,77 +533,86 @@ pub fn export_results(result: &FullAnalysisResult, path: &str) -> Result<(), Str
     metadata
         .set_name("Analysis Parameters")
         .map_err(excel_error)?;
+    let mut meta_row: u32 = 0;
     metadata
-        .write_string(0, 0, "Processing parameters (JSON)")
+        .write_string(meta_row, 0, "处理参数 (JSON)")
         .map_err(excel_error)?;
     metadata
         .write_string(
-            0,
+            meta_row,
             1,
             serde_json::to_string(&result.request).map_err(|e| e.to_string())?,
         )
         .map_err(excel_error)?;
-    metadata.write_string(1, 0, "X axis").map_err(excel_error)?;
+    meta_row += 1;
+    metadata
+        .write_string(meta_row, 0, "横轴来源")
+        .map_err(excel_error)?;
     metadata
         .write_string(
-            1,
+            meta_row,
             1,
             if result.has_real_time {
-                "Time column"
+                "时间列"
             } else {
-                "Zero-based valid sample index"
+                "从零开始的采样索引"
             },
         )
         .map_err(excel_error)?;
+    meta_row += 1;
     if result.request.mode == AnalysisMode::Droplet {
         metadata
-            .write_string(2, 0, "Response definition")
+            .write_string(meta_row, 0, "响应定义")
             .map_err(excel_error)?;
         metadata
             .write_string(
-                2,
+                meta_row,
                 1,
-                "highMinusLowBaselineV1: high raw level - low baseline at high center",
+                "highMinusLowBaselineV1：高平台原始电平 − 高平台中心处低基线",
             )
             .map_err(excel_error)?;
+        meta_row += 1;
         metadata
-            .write_string(3, 0, "Score interpretation")
+            .write_string(meta_row, 0, "评分说明")
             .map_err(excel_error)?;
         metadata
             .write_string(
-                3,
+                meta_row,
                 1,
-                "Heuristic, not accuracy. Manual-band segment score starts at 1.",
+                "规则评分（非准确率），手动幅度区间区段基准分为 1。",
             )
             .map_err(excel_error)?;
+        meta_row += 1;
         if let Some(settings) = &result.underway_settings {
             metadata
-                .write_string(4, 0, "走航流体延迟参数 (JSON)")
+                .write_string(meta_row, 0, "走航流体延迟参数 (JSON)")
                 .map_err(excel_error)?;
             metadata
                 .write_string(
-                    4,
+                    meta_row,
                     1,
                     serde_json::to_string(settings).map_err(|e| e.to_string())?,
                 )
                 .map_err(excel_error)?;
+            meta_row += 1;
         }
         if let Some(track) = &result.track_summary {
             metadata
-                .write_string(5, 0, "走航轨迹文件")
+                .write_string(meta_row, 0, "走航轨迹文件")
                 .map_err(excel_error)?;
             metadata
                 .write_string(
-                    5,
+                    meta_row,
                     1,
                     format!(
-                        "{} (valid {}/{})",
+                        "{} (有效 {}/{})",
                         track.file_name, track.valid_point_count, track.point_count
                     ),
                 )
                 .map_err(excel_error)?;
         }
     }
+    set_widths(metadata, &[28.0, 72.0])?;
     workbook.save(path).map_err(excel_error)
 }
 
@@ -751,11 +825,11 @@ where
                     .draw_series(
                         bottom
                             .iter()
-                            .map(|(x, y)| Circle::new((*x, *y), 6, PROCESSED_COLOR.filled())),
+                            .map(|(x, y)| Circle::new((*x, *y), 6, BOTTOM_COLOR.filled())),
                     )
                     .map_err(|error| format!("无法绘制低平台标记：{error:?}"))?
                     .label("低平台基线 (L)")
-                    .legend(|(x, y)| Circle::new((x + 17, y), 6, PROCESSED_COLOR.filled()));
+                    .legend(|(x, y)| Circle::new((x + 17, y), 6, BOTTOM_COLOR.filled()));
             }
             if !unknown.is_empty() {
                 chart
@@ -946,6 +1020,7 @@ mod tests {
             signal: Arc::new(signal),
             time: None,
             detection_timestamps_ms: None,
+            missing_timestamp_rows: 0,
             loop_indices: None,
             track_load_warning: None,
             dropped_rows: 0,
@@ -1291,5 +1366,94 @@ mod tests {
         assert_eq!(format_tick(1_000.5), "1,000.5");
         assert_eq!(format_tick(50_000.0), "50,000");
         assert_eq!(format_tick(12_345_678.0), "1.235e7");
+    }
+
+    #[test]
+    fn underway_excel_and_chart_colors_are_formatted_and_distinct() {
+        use calamine::{Data, Reader, open_workbook_auto};
+
+        let directory = tempdir().expect("temporary export directory");
+        let mut signal = Vec::new();
+        for _ in 0..2 {
+            signal.extend(vec![0.0348; 120]);
+            signal.extend(vec![0.0006; 60]);
+        }
+        signal.extend(vec![0.0348; 120]);
+        let dataset = fixture_dataset(signal);
+        let request = AnalysisRequest {
+            mode: AnalysisMode::Droplet,
+            preprocess: PreprocessParams {
+                smooth_window: 5,
+                smooth_order: 3,
+                clipping_percentile: 100.0,
+                ..PreprocessParams::default()
+            },
+            droplet: DropletParams {
+                amplitude_bands: None,
+                stability_window: 5,
+                min_segment_length: 3,
+                ..DropletParams::default()
+            },
+            ..AnalysisRequest::default()
+        };
+        let (mut result, _) = analyze_dataset(&dataset, &request, None);
+        assert!(!result.droplet_measurements.is_empty());
+
+        let epoch_detect: f64 = 1_770_000_010_000.0;
+        let epoch_tee: f64 = 1_770_000_005_000.0;
+        let epoch_intake: f64 = 1_770_000_000_000.0;
+        result.underway_associations = result
+            .droplet_measurements
+            .iter()
+            .map(|m| crate::underway::DropletGeoAssociation {
+                measurement_number: m.number,
+                high_segment: m.high_segment,
+                loop_index: Some(2),
+                detect_time_ms: Some(epoch_detect),
+                tee_mix_time_ms: Some(epoch_tee),
+                intake_time_ms: Some(epoch_intake),
+                total_lag_s: 10.0,
+                wgs84_lat: Some(30.123456),
+                wgs84_lng: Some(120.654321),
+                interpolated: true,
+                simulated: false,
+                preroll_used: true,
+                track_gap_s: Some(1.5),
+                status: crate::underway::GeoAssociationStatus::Interpolated,
+            })
+            .collect();
+        result.track_summary = Some(crate::underway::TrackSummary {
+            file_name: "track.csv".into(),
+            point_count: 10,
+            valid_point_count: 9,
+            start_ms: Some(epoch_intake),
+            end_ms: Some(epoch_detect),
+        });
+        result.underway_settings = None;
+
+        let workbook = directory.path().join("underway.xlsx");
+        export_results(&result, workbook.to_str().unwrap()).expect("underway Excel export");
+        let mut book = open_workbook_auto(&workbook).unwrap();
+        let sheet = book.worksheet_range("Droplet Results").unwrap();
+        assert_eq!(sheet.get_value((0, 21)), Some(&Data::String("使用预缓存".into())));
+        assert_eq!(sheet.get_value((0, 22)), Some(&Data::String("轨迹间隔 (s)".into())));
+        assert_eq!(sheet.get_value((1, 13)), Some(&Data::Float(2.0)));
+        assert_eq!(sheet.get_value((1, 14)), Some(&Data::Float(epoch_detect)));
+        assert_eq!(sheet.get_value((1, 16)), Some(&Data::Float(epoch_intake)));
+        assert_eq!(sheet.get_value((1, 21)), Some(&Data::String("是".into())));
+        assert_eq!(sheet.get_value((1, 22)), Some(&Data::Float(1.5)));
+
+        // When underway_settings is None, track metadata sits directly at row 4 without an empty gap
+        let metadata = book.worksheet_range("Analysis Parameters").unwrap();
+        assert_eq!(metadata.get_value((4, 0)), Some(&Data::String("走航轨迹文件".into())));
+        assert_eq!(
+            metadata.get_value((4, 1)),
+            Some(&Data::String("track.csv (有效 9/10)".into()))
+        );
+
+        let svg_path = directory.path().join("colors.svg");
+        export_chart(&result, svg_path.to_str().unwrap()).expect("SVG export");
+        let svg = std::fs::read_to_string(svg_path).expect("SVG text");
+        assert!(svg.contains("#1668C1"), "BOTTOM_COLOR missing from SVG");
     }
 }

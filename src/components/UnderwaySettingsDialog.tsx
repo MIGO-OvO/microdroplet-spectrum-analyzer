@@ -17,6 +17,29 @@ interface Props {
   onClose: () => void;
 }
 
+export function validateUnderwayForm(tau1Raw: string, tau2Raw: string, maxGapRaw: string): {
+  valid: boolean;
+  tau1: number;
+  tau2: number;
+  maxGap: number;
+  totalLag: number;
+} {
+  const parseField = (raw: string) => {
+    const trimmed = raw.trim();
+    if (!trimmed) return NaN;
+    return Number(trimmed);
+  };
+  const tau1 = parseField(tau1Raw);
+  const tau2 = parseField(tau2Raw);
+  const maxGap = parseField(maxGapRaw);
+  const totalLag = Number.isFinite(tau1) && Number.isFinite(tau2) ? tau1 + tau2 : NaN;
+  const valid =
+    Number.isFinite(tau1) && tau1 >= 0 && tau1 <= 86400
+    && Number.isFinite(tau2) && tau2 >= 0 && tau2 <= 86400
+    && Number.isFinite(maxGap) && maxGap > 0 && maxGap <= 3600;
+  return { valid, tau1, tau2, maxGap, totalLag };
+}
+
 export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Props) {
   const [tau1, setTau1] = useState("0");
   const [tau2, setTau2] = useState("0");
@@ -24,14 +47,49 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   const [track, setTrack] = useState<TrackSummary | null>(trackSummary);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [loadFailed, setLoadFailed] = useState(false);
   const [error, setError] = useState("");
   const tau1Field = useRef<HTMLInputElement>(null);
 
-  useEffect(() => { tau1Field.current?.focus(); }, []);
+  useEffect(() => {
+    if (!loading && !loadFailed) {
+      tau1Field.current?.focus();
+    }
+  }, [loading, loadFailed]);
+
+  useEffect(() => {
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !busy) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onWindowKeyDown);
+    return () => window.removeEventListener("keydown", onWindowKeyDown);
+  }, [busy, onClose]);
 
   useEffect(() => {
     setTrack(trackSummary);
   }, [trackSummary]);
+
+  const loadSettings = () => {
+    setLoading(true);
+    setLoadFailed(false);
+    setError("");
+    return getUnderwaySettings()
+      .then((settings) => {
+        setTau1(String(settings.tau1IntakeToTeeS));
+        setTau2(String(settings.tau2TeeToDetectorS));
+        setMaxGap(String(settings.maxTrackGapS));
+      })
+      .catch((cause) => {
+        setLoadFailed(true);
+        setError(errorMessage(cause));
+      })
+      .finally(() => {
+        setLoading(false);
+      });
+  };
 
   useEffect(() => {
     let cancelled = false;
@@ -43,7 +101,10 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
         setMaxGap(String(settings.maxTrackGapS));
       })
       .catch((cause) => {
-        if (!cancelled) setError(errorMessage(cause));
+        if (!cancelled) {
+          setLoadFailed(true);
+          setError(errorMessage(cause));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -51,21 +112,15 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
     return () => { cancelled = true; };
   }, []);
 
-  const t1 = Number(tau1);
-  const t2 = Number(tau2);
-  const gap = Number(maxGap);
-  const totalLag = Number.isFinite(t1) && Number.isFinite(t2) ? t1 + t2 : NaN;
-  const formValid =
-    Number.isFinite(t1) && t1 >= 0 && t1 <= 86400
-    && Number.isFinite(t2) && t2 >= 0 && t2 <= 86400
-    && Number.isFinite(gap) && gap > 0 && gap <= 3600;
+  const { valid: formValid, tau1: t1, tau2: t2, maxGap: gap, totalLag } = validateUnderwayForm(tau1, tau2, maxGap);
 
   const handleLoadTrack = async () => {
+    if (busy) return;
     setError("");
+    setBusy(true);
     try {
       const path = await chooseTrackFile();
       if (!path) return;
-      setBusy(true);
       const [summary, nextResult] = await loadTrackFile(path);
       setTrack(summary);
       onUpdated(summary, nextResult);
@@ -77,6 +132,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   };
 
   const handleClearTrack = async () => {
+    if (busy) return;
     setError("");
     setBusy(true);
     try {
@@ -91,7 +147,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   };
 
   const handleSave = async () => {
-    if (!formValid || busy) return;
+    if (!formValid || busy || loading || loadFailed) return;
     setBusy(true);
     setError("");
     const payload: UnderwayLagSettings = {
@@ -101,7 +157,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
     };
     try {
       const nextResult = await saveUnderwaySettings(payload);
-      onUpdated(track, nextResult, payload);
+      onUpdated(nextResult ? (nextResult.trackSummary ?? null) : track, nextResult, payload);
       onClose();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -118,7 +174,6 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
         aria-modal="true"
         aria-labelledby="underway-settings-title"
         onMouseDown={(event) => event.stopPropagation()}
-        onKeyDown={(event) => { if (event.key === "Escape" && !busy) onClose(); }}
       >
         <div className="dialog-heading">
           <span className="dialog-icon"><Clock3 size={20} aria-hidden="true" /></span>
@@ -130,9 +185,9 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
           </button>
         </div>
 
-        <form onSubmit={(event) => { event.preventDefault(); void handleSave(); }}>
+        <form noValidate onSubmit={(event) => { event.preventDefault(); void handleSave(); }}>
           <div className="dialog-body">
-            <fieldset disabled={busy || loading} className="dialog-fields sample-fields">
+            <fieldset disabled={busy || loading || loadFailed} className="dialog-fields sample-fields">
               <label className="field-stack">
                 <span>第一段延迟 τ1（进样口 → 四通混合，秒）</span>
                 <input
@@ -162,7 +217,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
                 <span>最大允许轨迹插值间隔（秒）</span>
                 <input
                   type="number"
-                  min="0.1"
+                  min="0.001"
                   max="3600"
                   step="any"
                   value={maxGap}
@@ -175,14 +230,20 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
               </output>
             </fieldset>
 
+            {!loading && !loadFailed && !formValid && (
+              <p className="field-error" role="status">
+                请填写有限数值：τ1、τ2 须在 0 ~ 86400 秒，最大轨迹间隔须在 (0, 3600] 秒。
+              </p>
+            )}
+
             <div className="sample-source-strip dialog-track-strip">
               <Navigation size={16} aria-hidden="true" />
               <div className="sample-source-info">
                 <strong>{track ? track.fileName : "未加载 GNSS 轨迹"}</strong>
                 <span>
                   {track
-                    ? `共 ${track.pointCount} 点（有效 ${track.validPointCount} 点）`
-                    : "无外部轨迹"}
+                    ? `共 ${track.pointCount} 点（有效 ${track.validPointCount} 点）· 载入或清除立即生效`
+                    : "无外部轨迹 · 载入后立即生效"}
                 </span>
               </div>
               <button className="button secondary compact-button" type="button" disabled={busy} onClick={() => void handleLoadTrack()}>
@@ -195,12 +256,27 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
               )}
             </div>
 
-            {error && <p className="field-error" role="alert">{error}</p>}
+            {error && (
+              <div className="field-error" role="alert">
+                {error}
+                {loadFailed && (
+                  <button
+                    className="button quiet compact-button"
+                    type="button"
+                    disabled={busy || loading}
+                    onClick={() => void loadSettings()}
+                    style={{ marginLeft: 8 }}
+                  >
+                    重试读取
+                  </button>
+                )}
+              </div>
+            )}
           </div>
 
           <div className="dialog-actions">
-            <button className="button secondary" type="button" onClick={onClose} disabled={busy}>取消</button>
-            <button className="button primary" type="submit" disabled={!formValid || busy || loading}>
+            <button className="button secondary" type="button" onClick={onClose} disabled={busy}>关闭</button>
+            <button className="button primary" type="submit" disabled={!formValid || busy || loading || loadFailed}>
               {busy ? "保存并重算中…" : "保存持久参数"}
             </button>
           </div>

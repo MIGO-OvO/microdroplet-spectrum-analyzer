@@ -189,14 +189,22 @@ export function readPngPpi(png: Uint8Array): { width: number; height: number; pp
   return width > 0 && height > 0 ? { width, height, ppiX, ppiY } : null;
 }
 
+export interface LabelObstacle {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 /**
- * 8-direction greedy label placement avoiding other labels, point symbols, and bounds.
+ * 8-direction greedy label placement avoiding other labels, point symbols, obstacles, and bounds.
  */
 export function layoutPointLabels(
   items: LabelCandidate[],
   bounds: { left: number; top: number; right: number; bottom: number },
   dotRadius: number,
   gap = 5,
+  obstacles: LabelObstacle[] = [],
 ): PlacedLabel[] {
   const placed: PlacedLabel[] = [];
   const padding = 2;
@@ -262,6 +270,18 @@ export function layoutPointLabels(
           (dotRadius + 2) * 2,
           (dotRadius + 2) * 2,
         ) * 2;
+      }
+      for (const obstacle of obstacles) {
+        penalty += rectsOverlap(
+          clampedX - padding,
+          clampedY - padding,
+          item.width + padding * 2,
+          item.height + padding * 2,
+          obstacle.x,
+          obstacle.y,
+          obstacle.width,
+          obstacle.height,
+        ) * 4;
       }
 
       if (penalty < bestPenalty) {
@@ -585,6 +605,57 @@ function niceColorbarTicks(min: number, max: number): number[] {
   return Array.from({ length: 6 }, (_, i) => min + ((max - min) * i) / 5);
 }
 
+function cartographicObstacles(
+  viewport: ExportViewport,
+  plotW: number,
+  plotH: number,
+  s: number,
+): { bar: MetricScaleBar; obstacles: LabelObstacle[] } {
+  const nx = plotW - 44 * s;
+  const ny = 48 * s;
+  const northArrowBox: LabelObstacle = {
+    x: nx - 26 * s,
+    y: ny - 34 * s,
+    width: 52 * s,
+    height: 68 * s,
+  };
+  const centerLat = 0.5 * (viewport.south + viewport.north);
+  const bar = niceMetricScaleBar(centerLat, viewport.east - viewport.west, plotW);
+  const bx = 22 * s;
+  const by = plotH - 28 * s;
+  const scaleBarBox: LabelObstacle = {
+    x: bx - 10 * s,
+    y: by - 28 * s,
+    width: bar.widthPx + 28 * s,
+    height: 46 * s,
+  };
+  return { bar, obstacles: [northArrowBox, scaleBarBox] };
+}
+
+function buildExportCaption(layers: MapLayers, mode: LayerMode, includeContours: boolean, tail: string): string {
+  const includedCount = layers.points.filter(p => !p.simulated && !p.excludedFromSurface).length;
+  const simulatedCount = layers.points.filter(p => p.simulated).length;
+  const excludedCount = layers.points.filter(p => p.excludedFromSurface).length;
+  const snappedCount = layers.points.filter(p => p.snappedToBoundary).length;
+
+  const shapes: string[] = ["● 实测"];
+  if (simulatedCount > 0) shapes.push(`◆ 模拟(${simulatedCount})`);
+  if (excludedCount > 0) shapes.push(`⊗ 未参与(${excludedCount})`);
+  if (snappedCount > 0) shapes.push(`◌ 吸附(${snappedCount})`);
+
+  const parts: string[] = [
+    `水域模拟: ${layers.hydrodynamics.regime === "river" ? `流动河道 (Pe=${layers.hydrodynamics.peclet})` : "静水湖库"}`,
+  ];
+  if (layers.backgroundValue !== null) {
+    parts.push(`本底 Cb=${formatConcentrationLabel(layers.backgroundValue)} ${layers.range?.unit ?? ""}`.trim());
+  }
+  parts.push(`参与计算实测点 n=${includedCount}`);
+  parts.push(shapes.join(" "));
+  if (mode === "contours" || includeContours) parts.push("叠加等浓度线");
+  parts.push(tail);
+  return parts.join("  ·  ");
+}
+
 /**
  * Render the complete publication-grade >300 PPI figure onto an offscreen Canvas
  * and embed the exact physical `pHYs` DPI chunk into the PNG byte stream.
@@ -790,6 +861,8 @@ export async function renderScientificMapPng(options: ScientificExportOptions): 
     ctx.restore();
   }
 
+  const { bar: scaleBar, obstacles } = cartographicObstacles(viewport, plotW, plotH, s);
+
   // Concentration value labels (controlled by showValues toggle)
   if (showValues) {
     const labelFontPx = Math.round(19 * s);
@@ -797,7 +870,7 @@ export async function renderScientificMapPng(options: ScientificExportOptions): 
     const labelPadX = Math.round(7 * s);
     const labelBoxH = Math.round(28 * s);
     const items = buildLabelItems(layers, viewport, text => ctx.measureText(text).width, labelFontPx, labelPadX, labelBoxH);
-    const placed = layoutPointLabels(items, { left: 6 * s, top: 6 * s, right: plotW - 6 * s, bottom: plotH - 6 * s }, dotR, 5 * s);
+    const placed = layoutPointLabels(items, { left: 6 * s, top: 6 * s, right: plotW - 6 * s, bottom: plotH - 6 * s }, dotR, 5 * s, obstacles);
     ctx.textBaseline = "middle";
     ctx.textAlign = "left";
     for (const lbl of placed) {
@@ -856,8 +929,7 @@ export async function renderScientificMapPng(options: ScientificExportOptions): 
 
   // Metric alternating scale bar (bottom-left inside plot)
   {
-    const centerLat = 0.5 * (viewport.south + viewport.north);
-    const bar = niceMetricScaleBar(centerLat, viewport.east - viewport.west, plotW);
+    const bar = scaleBar;
     const bx = 22 * s;
     const by = plotH - 28 * s;
     const barH = 10 * s;
@@ -970,18 +1042,12 @@ export async function renderScientificMapPng(options: ScientificExportOptions): 
 
   // Compact footer caption (metadata & legend note)
   {
-    const parts: string[] = [];
-    parts.push(`水域模拟: ${layers.hydrodynamics.regime === "river" ? `流动河道 (Pe=${layers.hydrodynamics.peclet})` : "静水湖库"}`);
-    if (layers.backgroundValue !== null) parts.push(`本底 Cb=${formatConcentrationLabel(layers.backgroundValue)} ${layers.range?.unit ?? ""}`);
-    parts.push(`实测点 n=${layers.points.length}`);
-    if (mode === "contours" || includeContours) parts.push("叠加等浓度线");
-    parts.push(`${ppi} PPI`);
-
+    const caption = buildExportCaption(layers, mode, includeContours, `${ppi} PPI`);
     ctx.fillStyle = "#53646f";
     ctx.font = `400 ${Math.round(18 * s)}px ${EXPORT_FONT_FAMILY}`;
     ctx.textAlign = "left";
     ctx.textBaseline = "top";
-    ctx.fillText(parts.join("  ·  "), plotX, plotY + plotH + 54 * s);
+    ctx.fillText(caption, plotX, plotY + plotH + 54 * s);
   }
 
   const blob = await new Promise<Blob>((resolve, reject) => {
@@ -1146,13 +1212,15 @@ export async function renderScientificMapSvg(options: ScientificExportOptions): 
     }
   }
 
+  const { bar: scaleBar, obstacles } = cartographicObstacles(viewport, plotW, plotH, s);
+
   // Concentration value labels
   if (showValues) {
     const labelFontPx = Math.round(19 * s);
     const labelPadX = Math.round(7 * s);
     const labelBoxH = Math.round(28 * s);
     const items = buildLabelItems(layers, viewport, text => text.length * labelFontPx * 0.58, labelFontPx, labelPadX, labelBoxH);
-    const placed = layoutPointLabels(items, { left: 6 * s, top: 6 * s, right: plotW - 6 * s, bottom: plotH - 6 * s }, dotR, 5 * s);
+    const placed = layoutPointLabels(items, { left: 6 * s, top: 6 * s, right: plotW - 6 * s, bottom: plotH - 6 * s }, dotR, 5 * s, obstacles);
     for (const lbl of placed) {
       parts.push(
         `<rect x="${lbl.boxX.toFixed(2)}" y="${lbl.boxY.toFixed(2)}" width="${lbl.width.toFixed(2)}" height="${lbl.height.toFixed(2)}" rx="${(4 * s).toFixed(2)}" fill="rgba(255,255,255,0.92)" stroke="#53646f" stroke-width="${(1.2 * s).toFixed(2)}"/>`,
@@ -1175,8 +1243,7 @@ export async function renderScientificMapSvg(options: ScientificExportOptions): 
 
   // Vector Metric Scale Bar
   {
-    const centerLat = 0.5 * (viewport.south + viewport.north);
-    const bar = niceMetricScaleBar(centerLat, viewport.east - viewport.west, plotW);
+    const bar = scaleBar;
     const bx = 22 * s;
     const by = plotH - 28 * s;
     const barH = 10 * s;
@@ -1244,15 +1311,14 @@ export async function renderScientificMapSvg(options: ScientificExportOptions): 
   }
 
   // Caption
-  const captionParts = [
-    `水域模拟: ${layers.hydrodynamics.regime === "river" ? `流动河道 (Pe=${layers.hydrodynamics.peclet})` : "静水湖库"}`,
-    ...(layers.backgroundValue !== null ? [`本底 Cb=${formatConcentrationLabel(layers.backgroundValue)} ${layers.range?.unit ?? ""}`] : []),
-    `实测点 n=${layers.points.length}`,
-    ...(mode === "contours" || includeContours ? ["叠加等浓度线"] : []),
+  const caption = buildExportCaption(
+    layers,
+    mode,
+    includeContours,
     `${EXPORT_WIDTH_INCHES}×${EXPORT_HEIGHT_INCHES} in · 矢量导出`,
-  ];
+  );
   parts.push(
-    `<text x="${plotX}" y="${(plotY + plotH + 68 * s).toFixed(2)}" font-size="${Math.round(18 * s)}" fill="#53646f">${escapeXml(captionParts.join("  ·  "))}</text>`,
+    `<text x="${plotX}" y="${(plotY + plotH + 68 * s).toFixed(2)}" font-size="${Math.round(18 * s)}" fill="#53646f">${escapeXml(caption)}</text>`,
     `</svg>`,
   );
   return parts.join("");

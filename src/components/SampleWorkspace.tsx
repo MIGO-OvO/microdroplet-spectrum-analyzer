@@ -608,16 +608,19 @@ export function SampleWorkspace({ desktop, busy, selected, onSelect, onReload }:
         />
 
         {layers.range && (
-          <div className="sampling-legend" aria-label="浓度色标">
+          <div className="sampling-legend" aria-label="浓度色标与图例">
             <span>浓度 <strong>{layers.range.unit}</strong></span>
             <span>{measurement(layers.range.min)}</span>
             <span className="sampling-color-ramp" style={{ background: concentrationGradient }} />
             <span>{measurement(layers.range.max)}</span>
+            <small>● 实测点</small>
+            {layers.points.some(p => p.simulated) && <small>◆ 模拟数据</small>}
+            {layers.points.some(p => p.excludedFromSurface) && <small>⊗ 未参与计算</small>}
             {layers.backgroundValue !== null && (
               <small>本底 {measurement(layers.backgroundValue)}</small>
             )}
             {layers.snappedCount > 0 && (
-              <small>近岸吸附 {layers.snappedCount} 点</small>
+              <small>◌ 近岸吸附 {layers.snappedCount} 点</small>
             )}
             {layers.excludedCount > 0 && (
               <small className="sampling-legend-warn">{layers.excludedCount} 个区域外点位未参与计算</small>

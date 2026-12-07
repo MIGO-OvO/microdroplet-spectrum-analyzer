@@ -36,13 +36,17 @@ export function samplePosition(record: SamplingRecord) {
   return coordinates ? { lat: coordinates.latitude, lng: coordinates.longitude } : null;
 }
 
+const GENERAL_ALLOWED_OUTCOMES = new Set(["unknown", "succeeded"]);
+const UNDERWAY_ALLOWED_OUTCOMES = new Set(["unknown", "succeeded", "running", "stopped", "cancelled"]);
+
 export function surfaceEligible(record: SamplingRecord) {
   const sample = record.source.metadata;
   const concentration = record.concentration;
   const isUnderwayPlateau = record.source.underwayPlateauNumber != null;
-  const outcomeOk = !sample?.outcome
-    || ["unknown", "succeeded"].includes(sample.outcome)
-    || (isUnderwayPlateau && sample.outcome !== "failed");
+  const normalizedOutcome = sample?.outcome?.trim().toLowerCase() ?? "";
+  const outcomeOk = !normalizedOutcome
+    || GENERAL_ALLOWED_OUTCOMES.has(normalizedOutcome)
+    || (isUnderwayPlateau && UNDERWAY_ALLOWED_OUTCOMES.has(normalizedOutcome));
   return !!samplePosition(record) && !sample?.simulated
     && outcomeOk
     && concentration != null && concentration.value >= 0 && concentration.notices.length === 0;

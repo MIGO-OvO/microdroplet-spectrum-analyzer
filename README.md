@@ -46,6 +46,7 @@ Windows 10/11 x64 is the release target. The installer is unsigned; organization
 - A local **processing history** tab: one record per analysed dataset (time, file, mode, response, counts,
   parameters) with an operator-editable data-source label and note, reload, parameter reuse, CSV export,
   and a 300-record local bound. Select a saved working curve to show concentrations directly in the table and CSV. See [docs/history.md](docs/history.md).
+- A **sampling map** tab alongside Data Processing, Calibration, and History: store per-plateau or single-sample records in SQLite (`samples.sqlite3`), compute 2D steady advection-diffusion PDE concentration fields and contours within a water polygon (with 8 m shoreline snapping and cross-bank isolation), and export 400/600 PPI PNG or vector SVG figures.
 - Custom title bar with minimize, maximize/restore, drag, and close controls.
 - Release builds are GUI-only: no console window is opened on Windows. Only `npm run tauri dev` keeps a
   terminal for developer logs.
@@ -111,7 +112,7 @@ Waveform CSV retains every selected sample in `time` (or `sample_index`), `origi
 Chart exports use a bounded rendering sample; Excel contains detected features, stable segments, length statistics and parameters.
 All calculations use full-resolution data. Excel input still requires workbook decoding in memory.
 
-Import a ROS raw spectrometer CSV to recognize sample windows and their WGS84 start positions. Enter coordinates manually during import or analysis to add or correct a position. Save the result to the local sampling database and add geolocated samples to the map. The desktop app uses the same keyless Google satellite tiles as USV GroundStation. [Sampling library and satellite map](README.zh-CN.md#采样库与卫星地图)
+- Import a ROS raw spectrometer CSV or a mission archive `.zip` (automatically extracting the shallowest `raw.csv` and pairing `track.csv`), or load a standalone `track.csv` via **走航延迟与轨迹**. Configure persistent hydraulic lags `τ1` (`intake → tee`, s), `τ2` (`tee → detector`, s), and `maxTrackGapS` (`(0, 3600]` s) to backtrack each high plateau to its intake WGS-84 position (`t_intake = t_detect - (τ1 + τ2)`), batch-save `"1 plateau = 1 sample"` into `samples.sqlite3`, and render 2D steady advection-diffusion PDE concentration fields (with 8 m shoreline snapping, cross-bank isolation, and 400/600 PPI PNG/SVG export) on the **采样地图** tab. The desktop app uses the same keyless Google satellite tiles as USV GroundStation. [Sampling library and satellite map](README.zh-CN.md#采样库与卫星地图)
 
 ## Measured scope
 

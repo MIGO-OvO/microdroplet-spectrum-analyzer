@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -9,24 +10,27 @@ use crate::export;
 use crate::models::{
     AnalysisRequest, AnalysisResponse, Dataset, DatasetSummary, ExportRequest, ExportResponse,
     FileInspection, FullAnalysisResult, InspectFileRequest, LoadDataRequest, ParameterSuggestion,
-    PreprocessCache, SuggestionRequest,
+    PreprocessCache, StableSegment, SuggestionRequest,
 };
 use crate::sample_store::{
     self, Concentration, CurveSnapshot, SampleDetails, SampleSource, SamplingRecord,
     SaveSampleRequest,
 };
 use crate::underway::{
-    TrackDataset, TrackSummary, UnderwayLagSettings, associate_droplets, load_settings_from_path,
-    load_track_from_path, save_settings_to_path, settings_path,
+    DropletGeoAssociation, GeoAssociationStatus, TrackDataset, TrackSummary, UnderwayLagSettings,
+    associate_droplets, load_settings_from_path, load_track_from_path, save_settings_to_path,
+    settings_path,
 };
 
 #[derive(Default)]
 struct SessionState {
     next_revision: u64,
     analysis_generation: u64,
+    underway_generation: u64,
     dataset: Option<Dataset>,
     sample_source: Option<SampleSource>,
     track: Option<Arc<TrackDataset>>,
+    track_is_manual: bool,
     preprocess_cache: Option<PreprocessCache>,
     last_result: Option<FullAnalysisResult>,
 }
@@ -36,11 +40,31 @@ pub struct AppState {
     session: Mutex<SessionState>,
 }
 
-fn load_app_underway_settings(app: &AppHandle) -> UnderwayLagSettings {
-    settings_path(app)
-        .ok()
-        .and_then(|path| load_settings_from_path(&path).ok())
-        .unwrap_or_default()
+const SETTINGS_WARN_PREFIX: &str = "走航延迟配置异常，已临时使用默认值：";
+
+fn load_app_underway_settings(app: &AppHandle) -> (UnderwayLagSettings, Option<String>) {
+    let path = match settings_path(app) {
+        Ok(path) => path,
+        Err(err) => {
+            return (
+                UnderwayLagSettings::default(),
+                Some(format!("{SETTINGS_WARN_PREFIX}{err}")),
+            );
+        }
+    };
+    match load_settings_from_path(&path) {
+        Ok(settings) => (settings, None),
+        Err(err) => (
+            UnderwayLagSettings::default(),
+            Some(format!("{SETTINGS_WARN_PREFIX}{err}")),
+        ),
+    }
+}
+
+fn push_unique_warning(warnings: &mut Vec<String>, warning: &str) {
+    if !warnings.iter().any(|item| item == warning) {
+        warnings.push(warning.to_owned());
+    }
 }
 
 fn refresh_underway_on_result(
@@ -48,19 +72,32 @@ fn refresh_underway_on_result(
     dataset: &Dataset,
     track: Option<&TrackDataset>,
     settings: &UnderwayLagSettings,
+    settings_warning: Option<&str>,
 ) {
     result.underway_settings = Some(settings.clone());
     result.track_summary = track.map(TrackDataset::summary);
-    if let Some(warning) = &dataset.track_load_warning
-        && !result.warnings.contains(warning)
-    {
-        result.warnings.push(warning.clone());
+    result
+        .warnings
+        .retain(|w| !w.starts_with(SETTINGS_WARN_PREFIX));
+    if let Some(warning) = settings_warning {
+        push_unique_warning(&mut result.warnings, warning);
+    }
+    if let Some(warning) = &dataset.track_load_warning {
+        push_unique_warning(&mut result.warnings, warning);
+    }
+    if dataset.missing_timestamp_rows > 0 {
+        let missing_warning = format!(
+            "检测到 {} 行缺少有效检测时间戳，相关高平台可能无法关联轨迹。",
+            dataset.missing_timestamp_rows
+        );
+        push_unique_warning(&mut result.warnings, &missing_warning);
     }
     if !result.droplet_measurements.is_empty()
         && (track.is_some() || dataset.has_underway_loops())
     {
         result.underway_associations = associate_droplets(
             &result.droplet_measurements,
+            &result.stable_segments,
             dataset.detection_timestamps_ms.as_deref().map(Vec::as_slice),
             dataset.loop_indices.as_deref().map(Vec::as_slice),
             track,
@@ -116,7 +153,12 @@ pub async fn load_data_file(
     if session.next_revision != revision {
         return Err("已选择其他数据，请重新载入。".into());
     }
-    session.track = loaded_track.map(Arc::new);
+    if loaded_track.is_some() {
+        session.track = loaded_track.map(Arc::new);
+        session.track_is_manual = false;
+    } else if !session.track_is_manual {
+        session.track = None;
+    }
     let track_summary = session.track.as_deref().map(TrackDataset::summary);
     let summary = data::summary(&dataset, source.metadata.clone(), track_summary);
     session.dataset = Some(dataset);
@@ -158,7 +200,7 @@ pub async fn analyze_signal(
     state: State<'_, AppState>,
     request: AnalysisRequest,
 ) -> Result<AnalysisResponse, String> {
-    let (dataset, cache, generation, track) = {
+    let (dataset, cache, generation, track, underway_gen) = {
         let mut session = state
             .session
             .lock()
@@ -172,19 +214,49 @@ pub async fn analyze_signal(
             session.preprocess_cache.clone(),
             session.analysis_generation,
             session.track.clone(),
+            session.underway_generation,
         )
     };
-    let settings = load_app_underway_settings(&app);
+    let (settings, settings_warning) = load_app_underway_settings(&app);
     let revision = dataset.revision;
     analyzer::validate_request(&dataset, &request)?;
     let (mut result, updated_cache) = tauri::async_runtime::spawn_blocking(move || {
         let (mut res, cache_out) = analyzer::analyze_dataset(&dataset, &request, cache.as_ref());
-        refresh_underway_on_result(&mut res, &dataset, track.as_deref(), &settings);
+        refresh_underway_on_result(
+            &mut res,
+            &dataset,
+            track.as_deref(),
+            &settings,
+            settings_warning.as_deref(),
+        );
         (res, cache_out)
     })
     .await
     .map_err(join_error)?;
     result.result_id = generation;
+    let latest_underway = {
+        let session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
+        if session.analysis_generation != generation
+            || session.dataset.as_ref().map(|data| data.revision) != Some(revision)
+        {
+            return Err("分析期间数据文件已更新，请重新运行分析。".into());
+        }
+        (session.underway_generation != underway_gen)
+            .then(|| (session.dataset.clone(), session.track.clone()))
+    };
+    if let Some((Some(latest_dataset), latest_track)) = latest_underway {
+        let (latest_settings, latest_warning) = load_app_underway_settings(&app);
+        refresh_underway_on_result(
+            &mut result,
+            &latest_dataset,
+            latest_track.as_deref(),
+            &latest_settings,
+            latest_warning.as_deref(),
+        );
+    }
     let response = analyzer::response_from_result(&result);
     let mut session = state
         .session
@@ -297,17 +369,24 @@ pub async fn save_underway_settings(
     let saved = tauri::async_runtime::spawn_blocking(move || save_settings_to_path(&path, &settings))
         .await
         .map_err(join_error)??;
-    let mut session = state
-        .session
-        .lock()
-        .map_err(|_| "数据会话不可用。".to_owned())?;
-    let dataset = session.dataset.clone();
-    let track = session.track.clone();
-    let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) else {
-        return Ok(None);
+    let updated_result = {
+        let mut session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话不可用。".to_owned())?;
+        session.underway_generation += 1;
+        let dataset = session.dataset.clone();
+        let track = session.track.clone();
+        if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
+            refresh_underway_on_result(result, &dataset, track.as_deref(), &saved, None);
+            Some(result.clone())
+        } else {
+            None
+        }
     };
-    refresh_underway_on_result(result, &dataset, track.as_deref(), &saved);
-    Ok(Some(analyzer::response_from_result(result)))
+    Ok(updated_result
+        .as_ref()
+        .map(analyzer::response_from_result))
 }
 
 #[tauri::command]
@@ -323,21 +402,40 @@ pub async fn load_track_file(
     .map_err(join_error)??;
     let track = Arc::new(track);
     let track_summary = track.summary();
-    let settings = load_app_underway_settings(&app);
-    let mut session = state
-        .session
-        .lock()
-        .map_err(|_| "数据会话不可用。".to_owned())?;
-    session.track = Some(Arc::clone(&track));
-    let response = if let (Some(dataset), Some(result)) =
-        (session.dataset.clone(), session.last_result.as_mut())
-    {
-        refresh_underway_on_result(result, &dataset, Some(&track), &settings);
-        Some(analyzer::response_from_result(result))
-    } else {
-        None
+    let (settings, settings_warning) = load_app_underway_settings(&app);
+    let updated_result = {
+        let mut session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话不可用。".to_owned())?;
+        session.underway_generation += 1;
+        session.track = Some(Arc::clone(&track));
+        session.track_is_manual = true;
+        let stale_warning = session
+            .dataset
+            .as_mut()
+            .and_then(|dataset| dataset.track_load_warning.take());
+        let dataset = session.dataset.clone();
+        if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
+            if let Some(old_warn) = stale_warning {
+                result.warnings.retain(|w| w != &old_warn);
+            }
+            refresh_underway_on_result(
+                result,
+                &dataset,
+                Some(&track),
+                &settings,
+                settings_warning.as_deref(),
+            );
+            Some(result.clone())
+        } else {
+            None
+        }
     };
-    Ok((track_summary, response))
+    Ok((
+        track_summary,
+        updated_result.as_ref().map(analyzer::response_from_result),
+    ))
 }
 
 #[tauri::command]
@@ -345,21 +443,39 @@ pub async fn clear_track_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<AnalysisResponse>, String> {
-    let settings = load_app_underway_settings(&app);
-    let mut session = state
-        .session
-        .lock()
-        .map_err(|_| "数据会话不可用。".to_owned())?;
-    session.track = None;
-    let response = if let (Some(dataset), Some(result)) =
-        (session.dataset.clone(), session.last_result.as_mut())
-    {
-        refresh_underway_on_result(result, &dataset, None, &settings);
-        Some(analyzer::response_from_result(result))
-    } else {
-        None
+    let (settings, settings_warning) = load_app_underway_settings(&app);
+    let updated_result = {
+        let mut session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话不可用。".to_owned())?;
+        session.underway_generation += 1;
+        session.track = None;
+        session.track_is_manual = false;
+        let stale_warning = session
+            .dataset
+            .as_mut()
+            .and_then(|dataset| dataset.track_load_warning.take());
+        let dataset = session.dataset.clone();
+        if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
+            if let Some(old_warn) = stale_warning {
+                result.warnings.retain(|w| w != &old_warn);
+            }
+            refresh_underway_on_result(
+                result,
+                &dataset,
+                None,
+                &settings,
+                settings_warning.as_deref(),
+            );
+            Some(result.clone())
+        } else {
+            None
+        }
     };
-    Ok(response)
+    Ok(updated_result
+        .as_ref()
+        .map(analyzer::response_from_result))
 }
 
 #[tauri::command]
@@ -385,17 +501,31 @@ pub async fn save_underway_samples(
             })
             .ok_or("分析结果已更新，请使用当前结果保存走航点位。".to_owned())?;
         let source = session.sample_source.clone().ok_or("当前没有采样文件。")?;
+        let assoc_map: HashMap<usize, &DropletGeoAssociation> = result
+            .underway_associations
+            .iter()
+            .map(|item| (item.measurement_number, item))
+            .collect();
+        let segment_map: HashMap<usize, &StableSegment> = result
+            .stable_segments
+            .iter()
+            .map(|seg| (seg.number, seg))
+            .collect();
         let mut details_list = Vec::new();
         for m in &result.droplet_measurements {
-            let assoc = result
-                .underway_associations
-                .iter()
-                .find(|item| item.measurement_number == m.number);
+            let assoc = assoc_map.get(&m.number).copied();
             let coords = assoc.and_then(|item| item.wgs84_lat.zip(item.wgs84_lng));
             if coords.is_none() && !request.include_unlocated {
                 continue;
             }
             let simulated = assoc.is_some_and(|item| item.simulated);
+            let pos_source = assoc.map(|item| match item.status {
+                GeoAssociationStatus::Exact => "track_exact",
+                GeoAssociationStatus::Interpolated => "track_interpolated",
+                GeoAssociationStatus::Simulated => "track_simulated",
+                _ => "track_unlocated",
+            });
+            let point_count = segment_map.get(&m.high_segment).map(|s| s.length).unwrap_or(1);
             let concentration = request
                 .curve
                 .as_ref()
@@ -403,11 +533,16 @@ pub async fn save_underway_samples(
                 .transpose()?;
             let mut warnings = result.warnings.clone();
             if let Some(a) = assoc {
+                let intake_text = a
+                    .intake_time_ms
+                    .filter(|t| t.is_finite())
+                    .map(|t| format!("{t:.0}ms"))
+                    .unwrap_or_else(|| "未知".to_owned());
                 warnings.push(format!(
-                    "高平台 #{} (H{}) 推算进样时间={:?}ms 状态={}",
+                    "高平台 #{} (H{}) 推算进样时间={} 状态={}",
                     m.number,
                     m.high_segment,
-                    a.intake_time_ms,
+                    intake_text,
                     a.status.zh_label()
                 ));
             }
@@ -418,7 +553,9 @@ pub async fn save_underway_samples(
                 source.clone(),
                 m.number,
                 coords,
+                pos_source,
                 simulated,
+                point_count,
                 m.corrected_signal,
                 concentration,
                 result.request.clone(),
