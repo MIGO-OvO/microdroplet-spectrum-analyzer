@@ -1,6 +1,9 @@
 use crate::csv_samples::{SampleColumns, SampleGroups, SampleMetadata, find_column};
 use crate::models::{ColumnInfo, Dataset, DatasetSummary, FileInspection, LoadDataRequest};
-use crate::underway::{TrackDataset, TrackSummary, load_track_from_path, load_track_from_reader};
+use crate::underway::{
+    BoundedReader, MAX_TRACK_CSV_BYTES, TrackDataset, TrackSummary, load_track_from_path,
+    load_track_from_reader,
+};
 use calamine::{DataType, Reader, open_workbook_auto};
 use std::fs::File;
 use std::io::Read;
@@ -9,41 +12,6 @@ use std::sync::Arc;
 use zip::ZipArchive;
 
 const MAX_ZIP_RAW_CSV_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_ZIP_TRACK_CSV_BYTES: u64 = 128 * 1024 * 1024;
-
-struct BoundedReader<R> {
-    inner: R,
-    remaining: u64,
-    limit: u64,
-}
-
-impl<R> BoundedReader<R> {
-    fn new(inner: R, limit: u64) -> Self {
-        Self {
-            inner,
-            remaining: limit,
-            limit,
-        }
-    }
-}
-
-impl<R: Read> Read for BoundedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let cap = (self.remaining.saturating_add(1) as usize).min(buf.len());
-        if cap == 0 {
-            return Ok(0);
-        }
-        let n = self.inner.read(&mut buf[..cap])?;
-        if (n as u64) > self.remaining {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("ZIP 条目超出安全大小上限 ({} 字节)", self.limit),
-            ));
-        }
-        self.remaining -= n as u64;
-        Ok(n)
-    }
-}
 
 fn file_name(path: &Path) -> String {
     path.file_name()
@@ -137,6 +105,7 @@ fn select_zip_entries(archive: &mut ZipArchive<File>) -> Result<(usize, Option<u
     let mut raw_choice: Option<(usize, usize)> = None;
     let mut fallback_choice: Option<(usize, usize)> = None;
     let mut track_choice: Option<(usize, usize)> = None;
+    let mut paired_track_choice: Option<(usize, usize)> = None;
     for idx in 0..archive.len() {
         let entry = archive
             .by_index(idx)
@@ -158,6 +127,8 @@ fn select_zip_entries(archive: &mut ZipArchive<File>) -> Result<(usize, Option<u
             pick_shallowest(&mut raw_choice, depth, idx);
         } else if base == "track.csv" {
             pick_shallowest(&mut track_choice, depth, idx);
+        } else if base.ends_with("_track.csv") {
+            pick_shallowest(&mut paired_track_choice, depth, idx);
         } else if base.ends_with(".csv")
             && !matches!(base, "summary.csv" | "sample_results.csv")
             && !trimmed.starts_with("raw_csv/")
@@ -170,7 +141,7 @@ fn select_zip_entries(archive: &mut ZipArchive<File>) -> Result<(usize, Option<u
         .or(fallback_choice)
         .map(|(_, idx)| idx)
         .ok_or("ZIP 归档中未找到 raw.csv 或原始采样 CSV 文件。")?;
-    Ok((chosen_raw, track_choice.map(|(_, idx)| idx)))
+    Ok((chosen_raw, track_choice.or(paired_track_choice).map(|(_, idx)| idx)))
 }
 
 // Stream CSV records and inspect Excel cells directly: no second table of owned strings.
@@ -246,19 +217,29 @@ fn visit_source_table(
         let entry = archive
             .by_index(raw_idx)
             .map_err(|e| format!("读取 ZIP raw.csv 失败：{e}"))?;
-        visit_csv_reader(BoundedReader::new(entry, MAX_ZIP_RAW_CSV_BYTES), visit)?
+        visit_csv_reader(
+            BoundedReader::new(entry, MAX_ZIP_RAW_CSV_BYTES, "ZIP raw.csv 条目"),
+            visit,
+        )?
     };
     let (track, warning) = if load_track {
         if let Some(idx) = track_idx {
             let entry = archive
                 .by_index(idx)
                 .map_err(|e| format!("读取 ZIP track.csv 失败：{e}"))?;
+            let entry_name = entry
+                .name()
+                .rsplit(['/', '\\'])
+                .next()
+                .filter(|name| !name.is_empty())
+                .unwrap_or("track.csv")
+                .to_owned();
             match load_track_from_reader(
-                BoundedReader::new(entry, MAX_ZIP_TRACK_CSV_BYTES),
-                "track.csv".into(),
+                BoundedReader::new(entry, MAX_TRACK_CSV_BYTES, "ZIP 轨迹 CSV 条目"),
+                entry_name.clone(),
             ) {
                 Ok(parsed) => (Some(parsed), None),
-                Err(err) => (None, Some(format!("归档内 track.csv 解析失败：{err}"))),
+                Err(err) => (None, Some(format!("归档内 {entry_name} 解析失败：{err}"))),
             }
         } else {
             (None, None)
@@ -273,13 +254,6 @@ fn find_sibling_track(path: &Path) -> (Option<TrackDataset>, Option<String>) {
     let Some(dir) = path.parent() else {
         return (None, None);
     };
-    let direct = dir.join("track.csv");
-    if direct.is_file() {
-        return match load_track_from_path(&direct) {
-            Ok(track) => (Some(track), None),
-            Err(err) => (None, Some(format!("同目录 track.csv 加载失败：{err}"))),
-        };
-    }
     if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
         let base = stem.strip_suffix("_raw").unwrap_or(stem);
         let paired = dir.join(format!("{base}_track.csv"));
@@ -289,6 +263,13 @@ fn find_sibling_track(path: &Path) -> (Option<TrackDataset>, Option<String>) {
                 Err(err) => (None, Some(format!("配对轨迹 {} 加载失败：{err}", paired.display()))),
             };
         }
+    }
+    let direct = dir.join("track.csv");
+    if direct.is_file() {
+        return match load_track_from_path(&direct) {
+            Ok(track) => (Some(track), None),
+            Err(err) => (None, Some(format!("同目录 track.csv 加载失败：{err}"))),
+        };
     }
     (None, None)
 }
@@ -771,5 +752,50 @@ mod tests {
         .unwrap();
         assert_eq!(zip_ds.signal.as_slice(), &[1.5]);
         assert_eq!(zip_track.unwrap().points[0].wgs84_lat, Some(30.0));
+
+        // Paired {base}_track.csv takes priority over generic track.csv in same folder
+        let paired_raw = dir.path().join("mission2_raw.csv");
+        let paired_track = dir.path().join("mission2_track.csv");
+        let generic_track = dir.path().join("track.csv");
+        std::fs::write(&paired_raw, "absorbance,received_at_ms\n0.5,1000\n").unwrap();
+        std::fs::write(&paired_track, "received_at_ms,wgs84_lat,wgs84_lng,valid\n1000,32.5,121.5,true\n").unwrap();
+        std::fs::write(&generic_track, "received_at_ms,wgs84_lat,wgs84_lng,valid\n1000,10.0,100.0,true\n").unwrap();
+        let (_, _, sibling_track) = load_with_track(
+            &LoadDataRequest {
+                path: paired_raw.to_string_lossy().into_owned(),
+                data_column_index: 0,
+                time_column_index: None,
+                sample_key: None,
+            },
+            3,
+        )
+        .unwrap();
+        assert_eq!(sibling_track.unwrap().points[0].wgs84_lat, Some(32.5));
+
+        // Archive with *_track.csv recognizes it as track and excludes it from fallback raw CSV
+        let paired_zip = NamedTempFile::with_suffix(".zip").unwrap();
+        {
+            let mut writer = zip::ZipWriter::new(paired_zip.reopen().unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            writer.start_file("mission_track.csv", opts).unwrap();
+            writer
+                .write_all(b"received_at_ms,wgs84_lat,wgs84_lng,valid\n3000,33.0,122.0,true\n")
+                .unwrap();
+            writer.start_file("run_signal.csv", opts).unwrap();
+            writer.write_all(b"absorbance\n2.5\n").unwrap();
+            writer.finish().unwrap();
+        }
+        let (pz_ds, _, pz_track) = load_with_track(
+            &LoadDataRequest {
+                path: paired_zip.path().to_string_lossy().into_owned(),
+                data_column_index: 0,
+                time_column_index: None,
+                sample_key: None,
+            },
+            4,
+        )
+        .unwrap();
+        assert_eq!(pz_ds.signal.as_slice(), &[2.5]);
+        assert_eq!(pz_track.unwrap().points[0].wgs84_lat, Some(33.0));
     }
 }

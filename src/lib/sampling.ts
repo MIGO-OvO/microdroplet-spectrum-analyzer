@@ -37,7 +37,7 @@ export function samplePosition(record: SamplingRecord) {
 }
 
 const GENERAL_ALLOWED_OUTCOMES = new Set(["unknown", "succeeded"]);
-const UNDERWAY_ALLOWED_OUTCOMES = new Set(["unknown", "succeeded", "running", "stopped", "cancelled"]);
+const UNDERWAY_ALLOWED_OUTCOMES = new Set(["unknown", "succeeded", "stopped"]);
 
 export function surfaceEligible(record: SamplingRecord) {
   const sample = record.source.metadata;

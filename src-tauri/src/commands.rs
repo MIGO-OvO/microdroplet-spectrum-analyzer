@@ -27,10 +27,12 @@ struct SessionState {
     next_revision: u64,
     analysis_generation: u64,
     underway_generation: u64,
+    settings_generation: u64,
     dataset: Option<Dataset>,
     sample_source: Option<SampleSource>,
     track: Option<Arc<TrackDataset>>,
     track_is_manual: bool,
+    underway_settings: Option<(UnderwayLagSettings, Option<String>)>,
     preprocess_cache: Option<PreprocessCache>,
     last_result: Option<FullAnalysisResult>,
 }
@@ -41,6 +43,41 @@ pub struct AppState {
 }
 
 const SETTINGS_WARN_PREFIX: &str = "走航延迟配置异常，已临时使用默认值：";
+const TRACK_WARN_PREFIXES: &[&str] = &[
+    "同目录 track.csv 加载失败：",
+    "配对轨迹 ",
+    "归档内 ",
+];
+
+async fn resolve_underway_settings(
+    app: &AppHandle,
+    state: &State<'_, AppState>,
+) -> Result<(UnderwayLagSettings, Option<String>), String> {
+    let settings_gen = {
+        let session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
+        if let Some(cached) = session.underway_settings.clone() {
+            return Ok(cached);
+        }
+        session.settings_generation
+    };
+    let app_handle = app.clone();
+    let loaded = tauri::async_runtime::spawn_blocking(move || load_app_underway_settings(&app_handle))
+        .await
+        .map_err(join_error)?;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
+    if session.settings_generation != settings_gen
+        && let Some(cached) = session.underway_settings.clone()
+    {
+        return Ok(cached);
+    }
+    Ok(session.underway_settings.get_or_insert(loaded).clone())
+}
 
 fn load_app_underway_settings(app: &AppHandle) -> (UnderwayLagSettings, Option<String>) {
     let path = match settings_path(app) {
@@ -76,9 +113,10 @@ fn refresh_underway_on_result(
 ) {
     result.underway_settings = Some(settings.clone());
     result.track_summary = track.map(TrackDataset::summary);
-    result
-        .warnings
-        .retain(|w| !w.starts_with(SETTINGS_WARN_PREFIX));
+    result.warnings.retain(|w| {
+        !w.starts_with(SETTINGS_WARN_PREFIX)
+            && !TRACK_WARN_PREFIXES.iter().any(|prefix| w.starts_with(prefix))
+    });
     if let Some(warning) = settings_warning {
         push_unique_warning(&mut result.warnings, warning);
     }
@@ -153,11 +191,16 @@ pub async fn load_data_file(
     if session.next_revision != revision {
         return Err("已选择其他数据，请重新载入。".into());
     }
+    let path_changed = session
+        .sample_source
+        .as_ref()
+        .is_some_and(|prev| prev.path != source.path);
     if loaded_track.is_some() {
         session.track = loaded_track.map(Arc::new);
         session.track_is_manual = false;
-    } else if !session.track_is_manual {
+    } else if path_changed || dataset.track_load_warning.is_some() || !session.track_is_manual {
         session.track = None;
+        session.track_is_manual = false;
     }
     let track_summary = session.track.as_deref().map(TrackDataset::summary);
     let summary = data::summary(&dataset, source.metadata.clone(), track_summary);
@@ -200,7 +243,7 @@ pub async fn analyze_signal(
     state: State<'_, AppState>,
     request: AnalysisRequest,
 ) -> Result<AnalysisResponse, String> {
-    let (dataset, cache, generation, track, underway_gen) = {
+    let (mut dataset, cache, generation, track, mut underway_gen) = {
         let mut session = state
             .session
             .lock()
@@ -217,14 +260,16 @@ pub async fn analyze_signal(
             session.underway_generation,
         )
     };
-    let (settings, settings_warning) = load_app_underway_settings(&app);
+    let (settings, settings_warning) = resolve_underway_settings(&app, &state).await?;
     let revision = dataset.revision;
     analyzer::validate_request(&dataset, &request)?;
+    let dataset_for_worker = dataset.clone();
     let (mut result, updated_cache) = tauri::async_runtime::spawn_blocking(move || {
-        let (mut res, cache_out) = analyzer::analyze_dataset(&dataset, &request, cache.as_ref());
+        let (mut res, cache_out) =
+            analyzer::analyze_dataset(&dataset_for_worker, &request, cache.as_ref());
         refresh_underway_on_result(
             &mut res,
-            &dataset,
+            &dataset_for_worker,
             track.as_deref(),
             &settings,
             settings_warning.as_deref(),
@@ -234,8 +279,44 @@ pub async fn analyze_signal(
     .await
     .map_err(join_error)?;
     result.result_id = generation;
-    let latest_underway = {
-        let session = state
+    let response = loop {
+        let (latest_gen, latest_track, latest_dataset, cached_settings) = {
+            let session = state
+                .session
+                .lock()
+                .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
+            if session.analysis_generation != generation
+                || session.dataset.as_ref().map(|data| data.revision) != Some(revision)
+            {
+                return Err("分析期间数据文件已更新，请重新运行分析。".into());
+            }
+            (
+                session.underway_generation,
+                session.track.clone(),
+                session.dataset.clone(),
+                session.underway_settings.clone(),
+            )
+        };
+        if latest_gen != underway_gen {
+            let (latest_settings, latest_warning) = match cached_settings {
+                Some(pair) => pair,
+                None => resolve_underway_settings(&app, &state).await?,
+            };
+            if let Some(latest_ds) = latest_dataset {
+                dataset = latest_ds;
+            }
+            refresh_underway_on_result(
+                &mut result,
+                &dataset,
+                latest_track.as_deref(),
+                &latest_settings,
+                latest_warning.as_deref(),
+            );
+            underway_gen = latest_gen;
+            continue;
+        }
+        let response = analyzer::response_from_result(&result);
+        let mut session = state
             .session
             .lock()
             .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
@@ -244,31 +325,13 @@ pub async fn analyze_signal(
         {
             return Err("分析期间数据文件已更新，请重新运行分析。".into());
         }
-        (session.underway_generation != underway_gen)
-            .then(|| (session.dataset.clone(), session.track.clone()))
+        if session.underway_generation != underway_gen {
+            continue;
+        }
+        session.preprocess_cache = Some(updated_cache);
+        session.last_result = Some(result);
+        break response;
     };
-    if let Some((Some(latest_dataset), latest_track)) = latest_underway {
-        let (latest_settings, latest_warning) = load_app_underway_settings(&app);
-        refresh_underway_on_result(
-            &mut result,
-            &latest_dataset,
-            latest_track.as_deref(),
-            &latest_settings,
-            latest_warning.as_deref(),
-        );
-    }
-    let response = analyzer::response_from_result(&result);
-    let mut session = state
-        .session
-        .lock()
-        .map_err(|_| "数据会话已损坏，请重新启动应用。".to_owned())?;
-    if session.analysis_generation != generation
-        || session.dataset.as_ref().map(|data| data.revision) != Some(revision)
-    {
-        return Err("分析期间数据文件已更新，请重新运行分析。".into());
-    }
-    session.preprocess_cache = Some(updated_cache);
-    session.last_result = Some(result);
     Ok(response)
 }
 
@@ -352,11 +415,32 @@ pub struct SaveUnderwaySamplesRequest {
 }
 
 #[tauri::command]
-pub async fn get_underway_settings(app: AppHandle) -> Result<UnderwayLagSettings, String> {
+pub async fn get_underway_settings(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UnderwayLagSettings, String> {
+    let settings_gen = {
+        let session = state
+            .session
+            .lock()
+            .map_err(|_| "数据会话不可用。".to_owned())?;
+        session.settings_generation
+    };
     let path = settings_path(&app)?;
-    tauri::async_runtime::spawn_blocking(move || load_settings_from_path(&path))
+    let loaded = tauri::async_runtime::spawn_blocking(move || load_settings_from_path(&path))
         .await
-        .map_err(join_error)?
+        .map_err(join_error)??;
+    let mut session = state
+        .session
+        .lock()
+        .map_err(|_| "数据会话不可用。".to_owned())?;
+    if session.settings_generation != settings_gen
+        && let Some((cached, _)) = session.underway_settings.as_ref()
+    {
+        return Ok(cached.clone());
+    }
+    session.underway_settings = Some((loaded.clone(), None));
+    Ok(loaded)
 }
 
 #[tauri::command]
@@ -374,7 +458,9 @@ pub async fn save_underway_settings(
             .session
             .lock()
             .map_err(|_| "数据会话不可用。".to_owned())?;
+        session.settings_generation += 1;
         session.underway_generation += 1;
+        session.underway_settings = Some((saved.clone(), None));
         let dataset = session.dataset.clone();
         let track = session.track.clone();
         if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
@@ -402,7 +488,7 @@ pub async fn load_track_file(
     .map_err(join_error)??;
     let track = Arc::new(track);
     let track_summary = track.summary();
-    let (settings, settings_warning) = load_app_underway_settings(&app);
+    let (settings, settings_warning) = resolve_underway_settings(&app, &state).await?;
     let updated_result = {
         let mut session = state
             .session
@@ -411,15 +497,11 @@ pub async fn load_track_file(
         session.underway_generation += 1;
         session.track = Some(Arc::clone(&track));
         session.track_is_manual = true;
-        let stale_warning = session
-            .dataset
-            .as_mut()
-            .and_then(|dataset| dataset.track_load_warning.take());
+        if let Some(dataset) = session.dataset.as_mut() {
+            dataset.track_load_warning = None;
+        }
         let dataset = session.dataset.clone();
         if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
-            if let Some(old_warn) = stale_warning {
-                result.warnings.retain(|w| w != &old_warn);
-            }
             refresh_underway_on_result(
                 result,
                 &dataset,
@@ -443,7 +525,7 @@ pub async fn clear_track_file(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Option<AnalysisResponse>, String> {
-    let (settings, settings_warning) = load_app_underway_settings(&app);
+    let (settings, settings_warning) = resolve_underway_settings(&app, &state).await?;
     let updated_result = {
         let mut session = state
             .session
@@ -452,15 +534,11 @@ pub async fn clear_track_file(
         session.underway_generation += 1;
         session.track = None;
         session.track_is_manual = false;
-        let stale_warning = session
-            .dataset
-            .as_mut()
-            .and_then(|dataset| dataset.track_load_warning.take());
+        if let Some(dataset) = session.dataset.as_mut() {
+            dataset.track_load_warning = None;
+        }
         let dataset = session.dataset.clone();
         if let (Some(dataset), Some(result)) = (dataset, session.last_result.as_mut()) {
-            if let Some(old_warn) = stale_warning {
-                result.warnings.retain(|w| w != &old_warn);
-            }
             refresh_underway_on_result(
                 result,
                 &dataset,
@@ -826,5 +904,42 @@ mod tests {
 
         let zero_slope = SaveUnderwayCurve { slope: 0.0, ..curve };
         assert!(compute_underway_concentration(1.0, &zero_slope).is_err());
+    }
+
+    #[test]
+    fn refresh_underway_strips_stale_settings_and_track_warnings() {
+        let dataset = Dataset {
+            revision: 1,
+            file_name: "raw.csv".into(),
+            columns: vec![crate::models::ColumnInfo {
+                index: 0,
+                name: "absorbance".into(),
+            }],
+            data_column_name: "absorbance".into(),
+            time_column_name: None,
+            signal: Arc::new(vec![0.1, 0.2]),
+            time: None,
+            detection_timestamps_ms: None,
+            missing_timestamp_rows: 0,
+            loop_indices: None,
+            track_load_warning: None,
+            dropped_rows: 0,
+        };
+        let (mut result, _) =
+            analyzer::analyze_dataset(&dataset, &AnalysisRequest::default(), None);
+        result.warnings = vec![
+            "走航延迟配置异常，已临时使用默认值：old".into(),
+            "配对轨迹 foo_track.csv 加载失败：bad".into(),
+            "归档内 track.csv 解析失败：bad".into(),
+            "非轨迹提示保留".into(),
+        ];
+        refresh_underway_on_result(
+            &mut result,
+            &dataset,
+            None,
+            &UnderwayLagSettings::default(),
+            None,
+        );
+        assert_eq!(result.warnings, vec!["非轨迹提示保留".to_owned()]);
     }
 }

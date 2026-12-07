@@ -40,15 +40,30 @@ export function validateUnderwayForm(tau1Raw: string, tau2Raw: string, maxGapRaw
   return { valid, tau1, tau2, maxGap, totalLag };
 }
 
+export const DEFAULT_UNDERWAY_FORM = {
+  tau1: "0",
+  tau2: "0",
+  maxGap: "5",
+} as const;
+
+export function applyUnderwayDefaultsRestore() {
+  return {
+    ...DEFAULT_UNDERWAY_FORM,
+    loadFailed: false,
+    settingsError: "",
+  };
+}
+
 export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Props) {
-  const [tau1, setTau1] = useState("0");
-  const [tau2, setTau2] = useState("0");
-  const [maxGap, setMaxGap] = useState("5");
+  const [tau1, setTau1] = useState<string>(DEFAULT_UNDERWAY_FORM.tau1);
+  const [tau2, setTau2] = useState<string>(DEFAULT_UNDERWAY_FORM.tau2);
+  const [maxGap, setMaxGap] = useState<string>(DEFAULT_UNDERWAY_FORM.maxGap);
   const [track, setTrack] = useState<TrackSummary | null>(trackSummary);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadFailed, setLoadFailed] = useState(false);
-  const [error, setError] = useState("");
+  const [settingsError, setSettingsError] = useState("");
+  const [trackError, setTrackError] = useState("");
   const tau1Field = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
@@ -75,7 +90,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   const loadSettings = () => {
     setLoading(true);
     setLoadFailed(false);
-    setError("");
+    setSettingsError("");
     return getUnderwaySettings()
       .then((settings) => {
         setTau1(String(settings.tau1IntakeToTeeS));
@@ -84,7 +99,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
       })
       .catch((cause) => {
         setLoadFailed(true);
-        setError(errorMessage(cause));
+        setSettingsError(errorMessage(cause));
       })
       .finally(() => {
         setLoading(false);
@@ -103,7 +118,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
       .catch((cause) => {
         if (!cancelled) {
           setLoadFailed(true);
-          setError(errorMessage(cause));
+          setSettingsError(errorMessage(cause));
         }
       })
       .finally(() => {
@@ -114,9 +129,19 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
 
   const { valid: formValid, tau1: t1, tau2: t2, maxGap: gap, totalLag } = validateUnderwayForm(tau1, tau2, maxGap);
 
+  const handleRestoreDefaults = () => {
+    if (busy) return;
+    const restored = applyUnderwayDefaultsRestore();
+    setTau1(restored.tau1);
+    setTau2(restored.tau2);
+    setMaxGap(restored.maxGap);
+    setLoadFailed(restored.loadFailed);
+    setSettingsError(restored.settingsError);
+  };
+
   const handleLoadTrack = async () => {
     if (busy) return;
-    setError("");
+    setTrackError("");
     setBusy(true);
     try {
       const path = await chooseTrackFile();
@@ -125,7 +150,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
       setTrack(summary);
       onUpdated(summary, nextResult);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setTrackError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -133,14 +158,14 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
 
   const handleClearTrack = async () => {
     if (busy) return;
-    setError("");
+    setTrackError("");
     setBusy(true);
     try {
       const nextResult = await clearTrackFile();
       setTrack(null);
       onUpdated(null, nextResult);
     } catch (cause) {
-      setError(errorMessage(cause));
+      setTrackError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -149,7 +174,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
   const handleSave = async () => {
     if (!formValid || busy || loading || loadFailed) return;
     setBusy(true);
-    setError("");
+    setSettingsError("");
     const payload: UnderwayLagSettings = {
       tau1IntakeToTeeS: t1,
       tau2TeeToDetectorS: t2,
@@ -160,7 +185,7 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
       onUpdated(nextResult ? (nextResult.trackSummary ?? null) : track, nextResult, payload);
       onClose();
     } catch (cause) {
-      setError(errorMessage(cause));
+      setSettingsError(errorMessage(cause));
     } finally {
       setBusy(false);
     }
@@ -256,19 +281,36 @@ export function UnderwaySettingsDialog({ trackSummary, onUpdated, onClose }: Pro
               )}
             </div>
 
-            {error && (
+            {trackError && (
               <div className="field-error" role="alert">
-                {error}
+                {trackError}
+              </div>
+            )}
+
+            {settingsError && (
+              <div className="field-error" role="alert">
+                {settingsError}
                 {loadFailed && (
-                  <button
-                    className="button quiet compact-button"
-                    type="button"
-                    disabled={busy || loading}
-                    onClick={() => void loadSettings()}
-                    style={{ marginLeft: 8 }}
-                  >
-                    重试读取
-                  </button>
+                  <>
+                    <button
+                      className="button quiet compact-button"
+                      type="button"
+                      disabled={busy || loading}
+                      onClick={() => void loadSettings()}
+                      style={{ marginLeft: 8 }}
+                    >
+                      重试读取
+                    </button>
+                    <button
+                      className="button secondary compact-button"
+                      type="button"
+                      disabled={busy || loading}
+                      onClick={handleRestoreDefaults}
+                      style={{ marginLeft: 8 }}
+                    >
+                      恢复默认参数
+                    </button>
+                  </>
                 )}
               </div>
             )}

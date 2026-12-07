@@ -18,8 +18,8 @@
 
 ## 走航流体延迟反算与逐高平台批量入库
 
-- 支持打开 `usv_ros` 导出的任务归档 `.zip`（自动解压 `raw.csv` 并配对加载 `track.csv`）或单独载入 `track.csv`；单遍流式提取 `received_at_ms` 与 `loop_index`。
-- 持久化配置两段流体延迟 `tau1_intake_to_tee_s`（进样口 → 四通）、`tau2_tee_to_detector_s`（四通 → 检测器）与最大轨迹插值间隔 `max_track_gap_s`，按 `t_intake = t_detect - (tau1 + tau2)` 对 WGS-84 轨迹线性插值并支持预缓存 `preroll` 回溯与 GPS 丢失识别。
+- 支持打开 `usv_ros` 导出的任务归档 `.zip`（自动解压 `raw.csv` 并配对加载 `track.csv` / `*_track.csv`）或单独载入 `track.csv`（限 128 MiB）；单遍流式提取 `received_at_ms` 与 `loop_index`。
+- 持久化配置两段流体延迟 `tau1_intake_to_tee_s`（进样口 → 四通）、`tau2_tee_to_detector_s`（四通 → 检测器）与最大轨迹插值间隔 `max_track_gap_s`，按 `t_intake = t_detect - (tau1 + tau2)` 对 WGS-84 轨迹线性插值并支持预缓存 `preroll` 回溯与 GPS 丢失识别；表面浓度场仅纳入 `succeeded` / `stopped` / `unknown` 实测走航记录。
 - `ResultsTable` 与 Excel 导出展示 `循环轮次`、推算进样时间、推算坐标与轨迹状态；支持按 `1 个高平台 = 1 个采样点` 批量写入采样库并沿 `(response - intercept) / slope` 反算浓度，保留工作曲线交叉定义提示与标定范围检查。
 
 ## 构建
@@ -32,6 +32,6 @@ npm run tauri -- build --bundles nsis
 
 ## 验证
 
-- Rust 75 项单元测试通过；3 项手动性能基准未运行。
+- Rust 76 项单元测试通过；3 项手动性能基准未运行。
 - 前端 10 个测试文件共 96 项测试通过；TypeScript 与 Vite 生产构建通过。
 - 需结合现场实测任务 `.zip`、航线 `track.csv` 与桌面图形窗口复核地图导出视觉对齐。

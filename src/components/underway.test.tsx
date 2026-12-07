@@ -3,8 +3,12 @@ import { renderToStaticMarkup } from "react-dom/server";
 
 import { ResultsTable } from "./ResultsTable";
 import { SaveSampleDialog, buildUnderwayCurvePayload, summarizeUnderwayBatch } from "./SaveSampleDialog";
-import { SampleMap } from "./SampleMap";
-import { UnderwaySettingsDialog, validateUnderwayForm } from "./UnderwaySettingsDialog";
+import { SampleMap, shouldCyclePointOnKeyDown } from "./SampleMap";
+import {
+  UnderwaySettingsDialog,
+  applyUnderwayDefaultsRestore,
+  validateUnderwayForm,
+} from "./UnderwaySettingsDialog";
 import { SAMPLE_DROPLET_RESULT, SAMPLE_SUMMARY } from "../lib/sample";
 import { surfaceEligible } from "../lib/sampling";
 import { buildMapLayers } from "../lib/sample-surface";
@@ -178,14 +182,15 @@ describe("underway sampling desktop views", () => {
       warnings: [],
     });
 
-    expect(surfaceEligible(makeRecord(1, { outcome: "cancelled" }, 1))).toBe(true);
-    expect(surfaceEligible(makeRecord(1, { outcome: "running" }, 1))).toBe(true);
+    expect(surfaceEligible(makeRecord(1, { outcome: "cancelled" }, 1))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "running" }, 1))).toBe(false);
     expect(surfaceEligible(makeRecord(1, { outcome: "stopped" }, 1))).toBe(true);
+    expect(surfaceEligible(makeRecord(1, { outcome: "unknown" }, 1))).toBe(true);
     expect(surfaceEligible(makeRecord(1, { outcome: "failed" }, 1))).toBe(false);
     expect(surfaceEligible(makeRecord(1, { outcome: "aborted" }, 1))).toBe(false);
     expect(surfaceEligible(makeRecord(1, { outcome: "interrupted" }, 1))).toBe(false);
     expect(surfaceEligible(makeRecord(1, { outcome: "error" }, 1))).toBe(false);
-    expect(surfaceEligible(makeRecord(1, { outcome: "running" }))).toBe(false);
+    expect(surfaceEligible(makeRecord(1, { outcome: "stopped" }))).toBe(false);
     expect(surfaceEligible(makeRecord(1, { simulated: true }, 1))).toBe(false);
 
     const eligibleRec = makeRecord(1, { outcome: "succeeded" }, 1);
@@ -245,10 +250,46 @@ describe("underway sampling desktop views", () => {
     expect(html).toContain('tabindex="0"');
     expect(html).toContain('role="application"');
     expect(html).toContain('aria-label="采样点与水体扩散图层"');
+    expect(html).toContain('aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight ArrowLeft ArrowRight"');
     expect(html).toContain('aria-live="polite"');
+
+    const containerToken = { name: "container" } as unknown as EventTarget;
+    const childCanvasToken = { name: "maplibre-canvas" } as unknown as EventTarget;
+    expect(
+      shouldCyclePointOnKeyDown(
+        { altKey: false, defaultPrevented: false, key: "ArrowRight", target: childCanvasToken },
+        "none",
+        containerToken,
+        3,
+      ),
+    ).toBe(0);
+    expect(
+      shouldCyclePointOnKeyDown(
+        { altKey: true, defaultPrevented: false, key: "ArrowRight", target: childCanvasToken },
+        "none",
+        containerToken,
+        3,
+      ),
+    ).toBe(1);
+    expect(
+      shouldCyclePointOnKeyDown(
+        { altKey: false, defaultPrevented: false, key: "ArrowLeft", target: containerToken },
+        "none",
+        containerToken,
+        3,
+      ),
+    ).toBe(-1);
+    expect(
+      shouldCyclePointOnKeyDown(
+        { altKey: true, defaultPrevented: true, key: "ArrowRight", target: childCanvasToken },
+        "none",
+        containerToken,
+        3,
+      ),
+    ).toBe(0);
   });
 
-  it("renders persistent tau1/tau2 fields and track status in UnderwaySettingsDialog", () => {
+  it("renders persistent tau1/tau2 fields, track status, and default restore recovery in UnderwaySettingsDialog", () => {
     const html = renderToStaticMarkup(
       <UnderwaySettingsDialog
         trackSummary={assocResult.trackSummary ?? null}
@@ -261,5 +302,15 @@ describe("underway sampling desktop views", () => {
     expect(html).toContain("最大允许轨迹插值间隔（秒）");
     expect(html).toContain("track.csv");
     expect(html).toContain("共 120 点（有效 118 点）");
+
+    const restored = applyUnderwayDefaultsRestore();
+    expect(restored).toEqual({
+      tau1: "0",
+      tau2: "0",
+      maxGap: "5",
+      loadFailed: false,
+      settingsError: "",
+    });
+    expect(validateUnderwayForm(restored.tau1, restored.tau2, restored.maxGap).valid).toBe(true);
   });
 });

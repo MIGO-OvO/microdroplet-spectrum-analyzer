@@ -259,19 +259,19 @@ pub fn build_underway_detail(
 ) -> SampleDetails {
     source.underway_plateau_number = Some(plateau_number);
     let mut meta = source.metadata.clone().unwrap_or_default();
+    if let Some(orig) = meta.outcome.as_deref()
+        && orig != "succeeded"
+    {
+        warnings.push(format!("原采集窗口状态：{orig}"));
+    }
     if let Some((lat, lng)) = lat_lng {
         meta.latitude = Some(lat);
         meta.longitude = Some(lng);
         meta.invalid_position = false;
-        if let Some(orig) = meta.outcome.as_deref()
-            && orig != "succeeded"
-        {
-            warnings.push(format!("原采集窗口状态：{orig}"));
-        }
     } else {
         meta.latitude = None;
         meta.longitude = None;
-        meta.invalid_position = true;
+        meta.invalid_position = false;
     }
     if let Some(src) = position_source {
         meta.position_source = Some(src.to_owned());
@@ -301,7 +301,9 @@ pub fn save_batch_at(
         return Ok(Vec::new());
     }
     let mut conn = connect(path)?;
-    let tx = conn.transaction().map_err(database_error)?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(database_error)?;
     let mut underway_prefixes: HashSet<String> = HashSet::new();
     let mut exact_keys: Vec<String> = Vec::with_capacity(batch.len());
     for details in &batch {
@@ -638,6 +640,7 @@ mod tests {
         let unlocated_meta = unlocated.source.metadata.unwrap();
         assert!(unlocated_meta.simulated);
         assert_eq!(unlocated_meta.outcome.as_deref(), Some("cancelled"));
-        assert!(unlocated_meta.invalid_position);
+        assert!(!unlocated_meta.invalid_position);
+        assert!(unlocated.warnings.iter().any(|w| w.contains("cancelled")));
     }
 }

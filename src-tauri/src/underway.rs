@@ -237,12 +237,71 @@ fn parse_bool_flag(raw: Option<&str>, default_value: bool) -> bool {
     }
 }
 
+pub(crate) const MAX_TRACK_CSV_BYTES: u64 = 128 * 1024 * 1024;
+
+pub(crate) struct BoundedReader<R> {
+    inner: R,
+    remaining: u64,
+    limit: u64,
+    label: &'static str,
+}
+
+impl<R> BoundedReader<R> {
+    pub(crate) fn new(inner: R, limit: u64, label: &'static str) -> Self {
+        Self {
+            inner,
+            remaining: limit,
+            limit,
+            label,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let cap = (self.remaining.saturating_add(1) as usize).min(buf.len());
+        if cap == 0 {
+            return Ok(0);
+        }
+        let n = self.inner.read(&mut buf[..cap])?;
+        if (n as u64) > self.remaining {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}超出安全大小上限 ({} 字节)", self.label, self.limit),
+            ));
+        }
+        self.remaining -= n as u64;
+        Ok(n)
+    }
+}
+
+fn is_gps_lost(pt: &TrackPoint) -> bool {
+    !pt.valid && pt.position_source.as_deref() == Some("gps_lost")
+}
+
 pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<TrackDataset, String> {
     let mut csv_reader = csv::ReaderBuilder::new().flexible(true).from_reader(reader);
     let headers = csv_reader
         .headers()
         .map_err(|error| format!("无法读取轨迹 CSV 表头：{error}"))?
         .clone();
+
+    if find_header(
+        &headers,
+        &[
+            "voltage",
+            "absorbance",
+            "intensity",
+            "wavelength",
+            "sample_id",
+            "frame_index",
+            "spectrum",
+        ],
+    )
+    .is_some()
+    {
+        return Err("检测到原始光谱或采样数据表头，请选择 GNSS 轨迹 CSV（track.csv）而非 raw.csv。".into());
+    }
 
     let ts_ms_col = find_header(&headers, &["received_at_ms", "timestamp_ms", "time_ms"]);
     let ts_sec_col = find_header(&headers, &["received_at", "timestamp", "time"]);
@@ -311,18 +370,35 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
         if let Some(prev) = deduped.last_mut()
             && (prev.timestamp_ms - pt.timestamp_ms).abs() <= 1e-9
         {
-            let prefer_incoming = (!prev.valid && pt.valid)
-                || (prev.valid && pt.valid && (prev.preroll || !pt.preroll));
-            if prefer_incoming {
-                prev.wgs84_lat = pt.wgs84_lat;
-                prev.wgs84_lng = pt.wgs84_lng;
-                prev.valid = pt.valid;
-                if pt.position_source.is_some() {
-                    prev.position_source = pt.position_source;
+            if is_gps_lost(prev) || is_gps_lost(&pt) {
+                let pt_is_lost = is_gps_lost(&pt);
+                if !is_gps_lost(prev) || pt_is_lost {
+                    prev.wgs84_lat = None;
+                    prev.wgs84_lng = None;
+                    prev.valid = false;
+                    prev.position_source = Some("gps_lost".to_owned());
+                    prev.preroll = if is_gps_lost(prev) && pt_is_lost {
+                        prev.preroll && pt.preroll
+                    } else {
+                        pt.preroll
+                    };
+                }
+            } else {
+                let prefer_incoming = (!prev.valid && pt.valid)
+                    || (prev.valid && pt.valid && (prev.preroll || !pt.preroll));
+                if prefer_incoming {
+                    prev.wgs84_lat = pt.wgs84_lat;
+                    prev.wgs84_lng = pt.wgs84_lng;
+                    prev.valid = pt.valid;
+                    if pt.position_source.is_some() {
+                        prev.position_source = pt.position_source;
+                    }
+                    prev.preroll = pt.preroll;
+                } else if prev.valid && pt.valid {
+                    prev.preroll = prev.preroll && pt.preroll;
                 }
             }
             prev.simulated = prev.simulated || pt.simulated;
-            prev.preroll = prev.preroll && pt.preroll;
             continue;
         }
         deduped.push(pt);
@@ -341,7 +417,7 @@ pub fn load_track_from_path(path: &Path) -> Result<TrackDataset, String> {
         .and_then(|value| value.to_str())
         .unwrap_or("track.csv")
         .to_owned();
-    load_track_from_reader(file, name)
+    load_track_from_reader(BoundedReader::new(file, MAX_TRACK_CSV_BYTES, "轨迹文件"), name)
 }
 
 fn time_tol_ms(t: f64) -> f64 {
@@ -370,21 +446,30 @@ fn segment_detect_time_ms(
     timestamps: Option<&[Option<f64>]>,
 ) -> Option<f64> {
     let ts = timestamps?;
+    let center_ts = ts
+        .get(m.center_index)
+        .copied()
+        .flatten()
+        .filter(|v| v.is_finite());
     if let Some(seg) = segment
         && seg.start_index < ts.len()
+        && seg.start_index <= seg.end_index
     {
         let end = seg.end_index.min(ts.len() - 1);
         let slice = &ts[seg.start_index..=end];
         let first = slice.iter().flatten().copied().find(|v| v.is_finite());
         let last = slice.iter().rev().flatten().copied().find(|v| v.is_finite());
         if let (Some(a), Some(b)) = (first, last) {
-            return Some(0.5 * (a + b));
+            if b >= a {
+                return Some(a + 0.5 * (b - a));
+            }
+            if let Some(center) = center_ts {
+                return Some(center);
+            }
+            return Some(a + 0.5 * (b - a));
         }
     }
-    ts.get(m.center_index)
-        .copied()
-        .flatten()
-        .filter(|v| v.is_finite())
+    center_ts
 }
 
 fn segment_loop_index(
@@ -396,6 +481,7 @@ fn segment_loop_index(
     let center_loop = loops.get(m.center_index).copied().flatten();
     if let Some(seg) = segment
         && seg.start_index < loops.len()
+        && seg.start_index <= seg.end_index
     {
         let end = seg.end_index.min(loops.len() - 1);
         let mut counts: HashMap<i64, usize> = HashMap::new();
@@ -822,7 +908,7 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
             "\u{feff} received_at_ms,wgs84_lat,wgs84_lng,valid,position_source,simulated,preroll\n\
              {t2},10.0,-179.9,true,gps,false,false\n\
              {t0},10.0,179.9,true,gps,,true\n\
-             {t0},,,false,gps_lost,false,true\n\
+             {t0},,,false,,false,false\n\
              {t1},20.0,179.95,true,lab_sim,,false\n\
              {t3},30.0,180.0,true,gps,false,false\n",
             t0 = base_ms as i64,
@@ -833,6 +919,7 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
         let track = load_track_from_reader(csv_data.as_bytes(), "track.csv".into()).unwrap();
         assert_eq!(track.points.len(), 4);
         assert!(track.points[0].valid);
+        assert!(track.points[0].preroll);
         assert!(track.points[1].simulated);
 
         let settings = UnderwayLagSettings {
@@ -908,7 +995,7 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
         let seg_loops = vec![Some(7), Some(7), Some(6), Some(7), Some(7)];
         let seg_assoc = associate_droplets(
             &[dummy_measurement(1, 1, 2)],
-            &[seg],
+            &[seg.clone()],
             Some(&seg_ts),
             Some(&seg_loops),
             Some(&anti_track),
@@ -918,5 +1005,57 @@ track_index,received_at_ms,wgs84_lat,wgs84_lng,valid,preroll,position_source
         assert_eq!(seg_assoc[0].detect_time_ms, Some(base_ms + 5_000.0));
         assert_eq!(seg_assoc[0].loop_index, Some(7));
         assert_eq!(seg_assoc[0].status, GeoAssociationStatus::Interpolated);
+
+        // Same-ms dedup preserves gps_lost (fail-closed) regardless of row order,
+        // and preserves preroll=true when invalid row at same ts lacks valid coords.
+        let dedup_csv = "\
+received_at_ms,wgs84_lat,wgs84_lng,valid,position_source,preroll
+1000,10.0,120.0,true,gps,false
+1000,,,false,gps_lost,false
+2000,,,false,gps_lost,true
+2000,10.1,120.1,true,gps,false
+3000,,,false,,false
+3000,10.2,120.2,true,gps,true
+";
+        let dedup_track = load_track_from_reader(dedup_csv.as_bytes(), "track.csv".into()).unwrap();
+        assert_eq!(dedup_track.points.len(), 3);
+        assert!(!dedup_track.points[0].valid);
+        assert_eq!(dedup_track.points[0].position_source.as_deref(), Some("gps_lost"));
+        assert!(!dedup_track.points[1].valid);
+        assert_eq!(dedup_track.points[1].position_source.as_deref(), Some("gps_lost"));
+        assert!(dedup_track.points[1].preroll);
+        assert!(dedup_track.points[2].valid);
+        assert!(dedup_track.points[2].preroll);
+
+        // Reject spectrometer raw.csv headers when passed to load_track_from_reader
+        let raw_err = load_track_from_reader(
+            "received_at_ms,voltage,wgs84_lat,wgs84_lng\n1000,0.5,30.0,120.0\n".as_bytes(),
+            "raw.csv".into(),
+        )
+        .unwrap_err();
+        assert!(raw_err.contains("raw.csv"));
+
+        // Reversed segment bounds & skewed plateau timestamps fall back safely to center_index
+        let malformed_seg = StableSegment {
+            start_index: 3,
+            end_index: 1,
+            center_index: 2,
+            ..seg.clone()
+        };
+        assert_eq!(
+            segment_detect_time_ms(&dummy_measurement(1, 1, 2), Some(&malformed_seg), Some(&[Some(10.0), Some(20.0), Some(35.0), Some(40.0)])),
+            Some(35.0)
+        );
+        let skewed_ts = vec![Some(base_ms + 9_000.0), Some(base_ms + 5_000.0), Some(base_ms + 4_500.0)];
+        let skewed_seg = StableSegment {
+            start_index: 0,
+            end_index: 2,
+            center_index: 1,
+            ..seg
+        };
+        assert_eq!(
+            segment_detect_time_ms(&dummy_measurement(1, 1, 1), Some(&skewed_seg), Some(&skewed_ts)),
+            Some(base_ms + 5_000.0)
+        );
     }
 }

@@ -467,6 +467,23 @@ function fitDomain(map: MapLibreMap, points: MapLayers["points"], polygon: Posit
   map.fitBounds([west, south, east, north], { padding: 48, maxZoom: 18, duration: 0 });
 }
 
+export function shouldCyclePointOnKeyDown(
+  event: Pick<KeyboardEvent, "altKey" | "defaultPrevented" | "key" | "target">,
+  editMode: MapEditMode,
+  containerEl: EventTarget | null,
+  pointCount: number,
+): number {
+  if (editMode !== "none" || pointCount <= 0 || event.defaultPrevented) {
+    return 0;
+  }
+  if (!event.altKey && event.target !== containerEl) {
+    return 0;
+  }
+  if (event.key === "ArrowRight") return 1;
+  if (event.key === "ArrowLeft") return -1;
+  return 0;
+}
+
 export function SampleMap(props: Props) {
   const { desktop, layers, mode, focused, showValues, editMode, activeRegionId } = props;
   const frame = useRef(props);
@@ -746,7 +763,6 @@ export function SampleMap(props: Props) {
       });
       viewport.on("render", redraw);
       viewport.on("mousedown", event => {
-        containerRef.current?.focus({ preventScroll: true });
         handlePointerDown(event.point, event.originalEvent.button, event.originalEvent.altKey);
       });
       viewport.on("mousemove", event => {
@@ -806,8 +822,13 @@ export function SampleMap(props: Props) {
       tabIndex={0}
       role="application"
       aria-label="采样点与水体扩散图层"
+      aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight ArrowLeft ArrowRight"
       style={{ cursor: cursorMode }}
-      onMouseDown={() => containerRef.current?.focus({ preventScroll: true })}
+      onMouseDown={event => {
+        if (!ready || event.target === containerRef.current) {
+          containerRef.current?.focus({ preventScroll: true });
+        }
+      }}
       onMouseLeave={() => setHoverReading(null)}
       onKeyDown={event => {
         const current = frame.current;
@@ -831,15 +852,16 @@ export function SampleMap(props: Props) {
           current.onDraftCommit(current.draftPolygon);
           return;
         }
-        if (
-          current.editMode === "none"
-          && (event.key === "ArrowRight" || event.key === "ArrowLeft")
-          && current.layers.points.length > 0
-        ) {
+        const delta = shouldCyclePointOnKeyDown(
+          event,
+          current.editMode,
+          containerRef.current,
+          current.layers.points.length,
+        );
+        if (delta !== 0) {
           event.preventDefault();
           const pts = current.layers.points;
           const idx = pts.findIndex(p => p.id === current.focused);
-          const delta = event.key === "ArrowRight" ? 1 : -1;
           const nextIdx = idx < 0
             ? (delta > 0 ? 0 : pts.length - 1)
             : (idx + delta + pts.length) % pts.length;
