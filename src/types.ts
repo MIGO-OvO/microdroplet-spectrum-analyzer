@@ -91,6 +91,48 @@ export interface FileInspection {
   suggestedTimeColumn?: number | null;
 }
 
+export interface UnderwayLagSettings {
+  tau1IntakeToTeeS: number;
+  tau2TeeToDetectorS: number;
+  maxTrackGapS: number;
+}
+
+export interface TrackSummary {
+  fileName: string;
+  pointCount: number;
+  validPointCount: number;
+  startMs?: number | null;
+  endMs?: number | null;
+}
+
+export type GeoAssociationStatus =
+  | "interpolated"
+  | "exact"
+  | "simulated"
+  | "gps_lost"
+  | "track_gap_exceeded"
+  | "before_track_start"
+  | "after_track_end"
+  | "missing_detect_timestamp"
+  | "no_track";
+
+export interface DropletGeoAssociation {
+  measurementNumber: number;
+  highSegment: number;
+  loopIndex?: number | null;
+  detectTimeMs: number | null;
+  teeMixTimeMs: number | null;
+  intakeTimeMs: number | null;
+  totalLagS: number;
+  wgs84Lat: number | null;
+  wgs84Lng: number | null;
+  interpolated: boolean;
+  simulated: boolean;
+  prerollUsed: boolean;
+  trackGapS: number | null;
+  status: GeoAssociationStatus;
+}
+
 export interface DatasetSummary {
   fileName: string;
   pointCount: number;
@@ -98,6 +140,8 @@ export interface DatasetSummary {
   hasRealTime: boolean;
   columns: ColumnInfo[];
   sample?: SampleMetadata | null;
+  hasDetectionTimestamps?: boolean;
+  trackSummary?: TrackSummary | null;
 }
 
 export interface SampleCoordinates {
@@ -136,6 +180,27 @@ export interface SaveSampleRequest {
   manualCoordinates?: SampleCoordinates | null;
 }
 
+export interface SaveUnderwayCurve {
+  id: string;
+  name: string;
+  updatedAt: string;
+  slope: number;
+  intercept: number;
+  unit: string;
+  minConcentration?: number | null;
+  maxConcentration?: number | null;
+  baseNotices?: string[];
+}
+
+export interface SaveUnderwaySamplesRequest {
+  resultId: number;
+  replaceExisting: boolean;
+  namePrefix: string;
+  analyte: string;
+  curve: SaveUnderwayCurve | null;
+  includeUnlocated: boolean;
+}
+
 export interface SamplingRecord extends Omit<SaveSampleRequest, "resultId" | "replaceExisting"> {
   id: number;
   savedAt: string;
@@ -144,6 +209,7 @@ export interface SamplingRecord extends Omit<SaveSampleRequest, "resultId" | "re
     fileName: string;
     signalColumn: number;
     timeColumn: number | null;
+    underwayPlateauNumber?: number | null;
     metadata: SampleMetadata | null;
   };
   response: number | null;
@@ -249,6 +315,9 @@ export interface AnalysisResponse {
   dropletStatistics: DropletStatistics;
   usedCachedPreprocess: boolean;
   warnings: string[];
+  underwayAssociations?: DropletGeoAssociation[];
+  underwaySettings?: UnderwayLagSettings | null;
+  trackSummary?: TrackSummary | null;
 }
 
 export const DEFAULT_REQUEST: AnalysisRequest = {

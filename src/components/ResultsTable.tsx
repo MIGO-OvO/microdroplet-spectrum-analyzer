@@ -27,6 +27,28 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
     if (position >= 0) setPage(Math.floor(position / ROWS_PER_PAGE));
   }, [result, evidence, selectedSegment]);
   const index = useMemo(() => result ? indexDroplets(result) : null, [result]);
+  const underwayMap = useMemo(() => {
+    const map = new Map<number, NonNullable<AnalysisResponse["underwayAssociations"]>[number]>();
+    for (const item of result?.underwayAssociations ?? []) {
+      map.set(item.measurementNumber, item);
+    }
+    return map;
+  }, [result]);
+  const hasUnderway = underwayMap.size > 0;
+  const formatAssocStatus = (status?: string) => {
+    switch (status) {
+      case "interpolated": return "已轨迹插值";
+      case "exact": return "轨迹精确匹配";
+      case "simulated": return "模拟轨迹匹配";
+      case "gps_lost": return "GPS丢失";
+      case "track_gap_exceeded": return "轨迹间隔超限";
+      case "before_track_start": return "早于轨迹起点";
+      case "after_track_end": return "晚于轨迹终点";
+      case "missing_detect_timestamp": return "缺少检测时间戳";
+      case "no_track": return "未加载轨迹";
+      default: return status || "未匹配";
+    }
+  };
   const count = !result ? 0 : evidence ? result.stableSegments.length
     : droplet ? result.dropletMeasurements.length : result.plateauFeatures.length;
   const pages = Math.max(1, Math.ceil(count / ROWS_PER_PAGE));
@@ -77,7 +99,11 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
           <table>
             <thead><tr>
               {(evidence ? ["区段", "检测类型", "用途 / 测量状态", "起始坐标", "中心坐标", "结束坐标", "原始电平", "长度 / 有效点数", "标准差", "规则评分"]
-                : droplet ? ["测量 #", "高平台", "中心坐标", "高平台实测值", "左低平台 / 电平", "右低平台 / 电平", "低平台基线", "校正信号 Δ", "基线方式", "规则评分", "质量标记"]
+                : droplet ? [
+                    "测量 #", "高平台", "中心坐标", "高平台实测值", "左低平台 / 电平", "右低平台 / 电平",
+                    "低平台基线", "校正信号 Δ", "基线方式", "规则评分", "质量标记",
+                    ...(hasUnderway ? ["循环轮次", "推算进样时间 (ms)", "推算坐标 (WGS84)", "轨迹状态"] : []),
+                  ]
                   : ["平台 #", "中心位置", "起始点", "结束点", "高度（精炼）", "长度", "平台标准差"]
               ).map(label => <th scope="col" key={label} title={label === "规则评分" ? SCORE_EXPLANATION : undefined}>{label}</th>)}
             </tr></thead>
@@ -90,7 +116,9 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
                   <td>{fmt(segment.level, 6)}</td><td>{segment.length} / {segment.effectiveLength}</td>
                   <td>{fmt(segment.standardDeviation, 6)}</td><td>{segment.confidence.toFixed(3)}</td>
                 </tr>
-              )) : droplet ? result.dropletMeasurements.slice(first, last).map(m => (
+              )) : droplet ? result.dropletMeasurements.slice(first, last).map(m => {
+                const assoc = hasUnderway ? underwayMap.get(m.number) : undefined;
+                return (
                 <tr key={m.number} className={selectedSegment === m.highSegment ? "selected-result" : undefined}>
                   <th scope="row">{m.number}</th><td>{pick("platform", m.highSegment)}</td>
                   <td>{fmt(m.center, 4)}</td><td>{fmt(m.highLevel, 6)}</td>
@@ -99,8 +127,14 @@ export function ResultsTable({ result, exporting, onExportData, onExportChart, o
                   <td>{fmt(m.baselineReference, 6)}</td><td className="emphasis-cell">{fmt(m.correctedSignal, 6)}</td>
                   <td>{formatReferenceMode(m.referenceMode)}</td><td>{m.confidence.toFixed(3)}</td>
                   <td className="quality-flags">{m.qualityFlags.length ? m.qualityFlags.map(formatQualityFlag).join("、") : "无标记"}</td>
+                  {hasUnderway && <>
+                    <td>{assoc?.loopIndex ?? "—"}</td>
+                    <td>{assoc?.intakeTimeMs != null ? Math.round(assoc.intakeTimeMs) : "—"}</td>
+                    <td>{assoc?.wgs84Lat != null && assoc?.wgs84Lng != null ? `${assoc.wgs84Lat.toFixed(6)}, ${assoc.wgs84Lng.toFixed(6)}` : "—"}</td>
+                    <td>{formatAssocStatus(assoc?.status)}</td>
+                  </>}
                 </tr>
-              )) : result.plateauFeatures.slice(first, last).map(f => (
+              ); }) : result.plateauFeatures.slice(first, last).map(f => (
                 <tr key={f.number}><th scope="row">{f.number}</th><td>{fmt(f.center, 4)}</td><td>{fmt(f.start, 4)}</td>
                   <td>{fmt(f.end, 4)}</td><td>{fmt(f.height, 6)}</td><td>{f.length}</td><td>{fmt(f.standardDeviation, 6)}</td></tr>
               ))}

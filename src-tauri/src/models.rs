@@ -200,6 +200,8 @@ pub struct DatasetSummary {
     pub has_real_time: bool,
     pub columns: Vec<ColumnInfo>,
     pub sample: Option<crate::csv_samples::SampleMetadata>,
+    pub has_detection_timestamps: bool,
+    pub track_summary: Option<crate::underway::TrackSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -436,6 +438,10 @@ pub struct AnalysisResponse {
     pub droplet_statistics: DropletStatistics,
     pub used_cached_preprocess: bool,
     pub warnings: Vec<String>,
+    #[serde(default)]
+    pub underway_associations: Vec<crate::underway::DropletGeoAssociation>,
+    pub underway_settings: Option<crate::underway::UnderwayLagSettings>,
+    pub track_summary: Option<crate::underway::TrackSummary>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -478,7 +484,19 @@ pub struct Dataset {
     pub time_column_name: Option<String>,
     pub signal: Arc<Vec<f64>>,
     pub time: Option<Arc<Vec<f64>>>,
+    pub detection_timestamps_ms: Option<Arc<Vec<Option<f64>>>>,
+    pub missing_timestamp_rows: usize,
+    pub loop_indices: Option<Arc<Vec<Option<i64>>>>,
+    pub track_load_warning: Option<String>,
     pub dropped_rows: usize,
+}
+
+impl Dataset {
+    pub fn has_underway_loops(&self) -> bool {
+        self.loop_indices
+            .as_ref()
+            .is_some_and(|loops| loops.iter().any(Option::is_some))
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -500,4 +518,7 @@ pub struct FullAnalysisResult {
     pub droplet_statistics: DropletStatistics,
     pub used_cached_preprocess: bool,
     pub warnings: Vec<String>,
+    pub underway_associations: Vec<crate::underway::DropletGeoAssociation>,
+    pub underway_settings: Option<crate::underway::UnderwayLagSettings>,
+    pub track_summary: Option<crate::underway::TrackSummary>,
 }

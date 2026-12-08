@@ -237,6 +237,7 @@ function draw(
   for (const point of orderedPoints) {
     const { x, y } = project(point.position);
     const active = point.id === focused;
+    const r = active ? 8 : 6;
     ctx.save();
     if (point.snappedToBoundary) {
       ctx.beginPath();
@@ -247,26 +248,56 @@ function draw(
       ctx.stroke();
       ctx.setLineDash([]);
     }
-    ctx.beginPath();
-    ctx.arc(x, y, active ? 8 : 6, 0, 2 * Math.PI);
-    ctx.lineWidth = active ? 3 : 2;
     if (point.excludedFromSurface) {
-      ctx.globalAlpha = 0.65;
-      ctx.fillStyle = "#7a8b95";
-      ctx.strokeStyle = "#ffffff";
-    } else {
+      // Hollow dashed circle + cross conveys exclusion without relying solely on muted gray.
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 2 * Math.PI);
+      ctx.fillStyle = "rgba(255, 255, 255, 0.92)";
+      ctx.fill();
+      ctx.setLineDash([2.5, 2]);
+      ctx.lineWidth = active ? 2.6 : 1.8;
+      ctx.strokeStyle = active ? "#f0b44d" : "#5d6e78";
+      ctx.stroke();
+      ctx.setLineDash([]);
+      const c = r * 0.55;
+      ctx.beginPath();
+      ctx.moveTo(x - c, y - c);
+      ctx.lineTo(x + c, y + c);
+      ctx.moveTo(x + c, y - c);
+      ctx.lineTo(x - c, y + c);
+      ctx.lineWidth = 1.5;
+      ctx.strokeStyle = "#5d6e78";
+      ctx.stroke();
+    } else if (point.simulated) {
+      // Diamond shape distinguishes simulated samples from circular field points.
+      const dr = r * 1.15;
+      ctx.beginPath();
+      ctx.moveTo(x, y - dr);
+      ctx.lineTo(x + dr, y);
+      ctx.lineTo(x, y + dr);
+      ctx.lineTo(x - dr, y);
+      ctx.closePath();
+      ctx.lineWidth = active ? 3 : 2;
       ctx.strokeStyle = active ? "#f0b44d" : "#f5fafc";
-      ctx.fillStyle = point.simulated ? "#a7772c" : point.color;
+      ctx.fillStyle = "#a7772c";
+      ctx.fill();
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, 2 * Math.PI);
+      ctx.lineWidth = active ? 3 : 2;
+      ctx.strokeStyle = active ? "#f0b44d" : "#f5fafc";
+      ctx.fillStyle = point.color;
+      ctx.fill();
+      ctx.stroke();
     }
-    ctx.fill();
-    ctx.stroke();
     ctx.restore();
   }
 
   // 5b. Concentration value pills (controlled by showValues toggle)
   if (showValues && editMode !== "draw" && layers.points.length > 0) {
     ctx.save();
-    ctx.font = '600 12px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
+    ctx.font = '600 13px "Segoe UI Variable Text", "Segoe UI", "Microsoft YaHei UI", sans-serif';
     const prioritized = [
       ...layers.points.filter(point => point.id === focused),
       ...layers.points.filter(point => point.id !== focused),
@@ -436,9 +467,27 @@ function fitDomain(map: MapLibreMap, points: MapLayers["points"], polygon: Posit
   map.fitBounds([west, south, east, north], { padding: 48, maxZoom: 18, duration: 0 });
 }
 
+export function shouldCyclePointOnKeyDown(
+  event: Pick<KeyboardEvent, "altKey" | "defaultPrevented" | "key" | "target">,
+  editMode: MapEditMode,
+  containerEl: EventTarget | null,
+  pointCount: number,
+): number {
+  if (editMode !== "none" || pointCount <= 0 || event.defaultPrevented) {
+    return 0;
+  }
+  if (!event.altKey && event.target !== containerEl) {
+    return 0;
+  }
+  if (event.key === "ArrowRight") return 1;
+  if (event.key === "ArrowLeft") return -1;
+  return 0;
+}
+
 export function SampleMap(props: Props) {
-  const { desktop, layers, mode, showValues, editMode, activeRegionId } = props;
+  const { desktop, layers, mode, focused, showValues, editMode, activeRegionId } = props;
   const frame = useRef(props);
+  const containerRef = useRef<HTMLDivElement>(null);
   const mapHost = useRef<HTMLDivElement>(null);
   const overlay = useRef<HTMLCanvasElement>(null);
   const offscreen = useRef<HTMLCanvasElement | null>(null);
@@ -511,8 +560,10 @@ export function SampleMap(props: Props) {
   useEffect(() => {
     if (editMode !== "draw") return;
     const onKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented) return;
       if (event.key === "Escape") {
         event.preventDefault();
+        lockedBounds.current = null;
         frame.current.onDraftCancel();
       } else if (event.key === "Backspace" && frame.current.draftPolygon.length > 0) {
         event.preventDefault();
@@ -761,19 +812,68 @@ export function SampleMap(props: Props) {
     return { x: event.clientX - rect.left, y: event.clientY - rect.top };
   };
 
+  const focusedPoint = focused == null ? null : layers.points.find(p => p.id === focused) ?? null;
+
   return (
     <div
+      ref={containerRef}
       className="sampling-map-display"
       data-layer={mode}
+      tabIndex={0}
+      role="application"
+      aria-label="采样点与水体扩散图层"
+      aria-keyshortcuts="Alt+ArrowLeft Alt+ArrowRight ArrowLeft ArrowRight"
       style={{ cursor: cursorMode }}
+      onMouseDown={event => {
+        if (!ready || event.target === containerRef.current) {
+          containerRef.current?.focus({ preventScroll: true });
+        }
+      }}
       onMouseLeave={() => setHoverReading(null)}
+      onKeyDown={event => {
+        const current = frame.current;
+        if (event.key === "Escape" && current.editMode === "draw") {
+          event.preventDefault();
+          event.stopPropagation();
+          lockedBounds.current = null;
+          current.onDraftCancel();
+          return;
+        }
+        if (event.key === "Backspace" && current.editMode === "draw" && current.draftPolygon.length > 0) {
+          event.preventDefault();
+          event.stopPropagation();
+          current.onDraftChange(current.draftPolygon.slice(0, -1));
+          return;
+        }
+        if (event.key === "Enter" && current.editMode === "draw" && current.draftPolygon.length >= 3) {
+          event.preventDefault();
+          event.stopPropagation();
+          lockedBounds.current = null;
+          current.onDraftCommit(current.draftPolygon);
+          return;
+        }
+        const delta = shouldCyclePointOnKeyDown(
+          event,
+          current.editMode,
+          containerRef.current,
+          current.layers.points.length,
+        );
+        if (delta !== 0) {
+          event.preventDefault();
+          const pts = current.layers.points;
+          const idx = pts.findIndex(p => p.id === current.focused);
+          const nextIdx = idx < 0
+            ? (delta > 0 ? 0 : pts.length - 1)
+            : (idx + delta + pts.length) % pts.length;
+          current.onFocus(pts[nextIdx].id);
+        }
+      }}
     >
       <div ref={mapHost} className="sample-satellite" role="region" aria-label="Google 卫星地图" aria-hidden={!ready} />
       <canvas
         ref={overlay}
         className="sample-map-overlay"
         data-on-map={ready}
-        aria-label="采样点与水体扩散图层"
         onMouseDown={event => {
           if (ready) return;
           handlePointerDown(eventPixel(event), event.button, event.altKey);
@@ -832,6 +932,11 @@ export function SampleMap(props: Props) {
           理论浓度 <strong>{formatConcentrationLabel(hoverReading.value)}</strong> {hoverReading.unit}
         </div>
       )}
+      <div className="visually-hidden" role="status" aria-live="polite">
+        {focusedPoint
+          ? `当前选中采样点：${focusedPoint.name}${focusedPoint.value !== null ? `，浓度 ${formatConcentrationLabel(focusedPoint.value)} ${focusedPoint.unit}` : ""}${focusedPoint.simulated ? "（模拟数据）" : ""}${focusedPoint.excludedFromSurface ? "（未参与浓度面计算）" : ""}`
+          : ""}
+      </div>
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import "./sampling.css";
 import {
   AlertCircle,
+  Clock3,
   Database,
   FolderOpen,
   MapPin,
@@ -21,6 +22,7 @@ import { SummaryPanel } from "./components/SummaryPanel";
 import { SaveSampleDialog } from "./components/SaveSampleDialog";
 import { SampleCoordinatesDialog } from "./components/SampleCoordinates";
 import { SampleWorkspace } from "./components/SampleWorkspace";
+import { UnderwaySettingsDialog } from "./components/UnderwaySettingsDialog";
 import {
   chooseChartPath,
   chooseDataFile,
@@ -57,6 +59,7 @@ import {
   type FileInspection,
   type SampleCoordinates,
   type SamplingRecord,
+  type TrackSummary,
 } from "./types";
 
 const LARGE_DATA_THRESHOLD = 1_000_000;
@@ -100,6 +103,8 @@ export default function App() {
   const [pendingFile, setPendingFile] = useState<PendingFile | null>(null);
   const [loadedFile, setLoadedFile] = useState<PendingFile | null>(null);
   const [saveSampleOpen, setSaveSampleOpen] = useState(false);
+  const [underwayDialogOpen, setUnderwayDialogOpen] = useState(false);
+  const [standaloneTrack, setStandaloneTrack] = useState<TrackSummary | null>(null);
   const [coordinateDialogOpen, setCoordinateDialogOpen] = useState(false);
   const [coordinatesByWindow, setCoordinatesByWindow] = useState<SampleCoordinatesByWindow>({});
   const [mapSamples, setMapSamples] = useState<number[]>([]);
@@ -185,6 +190,7 @@ export default function App() {
         const nextResult = await runAnalysis(currentRequest);
         if (sequence !== analysisSequence.current) return;
         setResult(nextResult);
+        setStandaloneTrack(nextResult.trackSummary ?? null);
         setDirty(false);
         setStatus(completionStatus(nextResult));
         const origin = recordOrigin.current;
@@ -222,6 +228,7 @@ export default function App() {
       summaryRef.current = loaded;
       setRequest(nextRequest);
       setSummary(loaded);
+      setStandaloneTrack(loaded.trackSummary ?? null);
       setResult(null);
       setDatasetKey((key) => key + 1);
       setPendingFile(null);
@@ -449,7 +456,7 @@ export default function App() {
   const handleReloadSample = async (record: SamplingRecord) => {
     const { source, parameters } = record;
     await reloadSource({ path: source.path, signalColumn: source.signalColumn,
-      timeColumn: source.timeColumn, sampleKey: source.metadata?.key }, source.fileName, parameters, record.manualCoordinates);
+      timeColumn: source.timeColumn, sampleKey: source.metadata?.key || undefined }, source.fileName, parameters, record.manualCoordinates);
   };
 
   const handleReuseHistoryParameters = (entry: HistoryEntry) => {
@@ -543,17 +550,24 @@ export default function App() {
       />
       {panel === "samples" && <SampleWorkspace desktop={desktopRuntime} selected={mapSamples} onSelect={setMapSamples}
         onReload={record => void handleReloadSample(record)} busy={fileBusy || analyzing} />}
-      {panel === "analysis" && desktopRuntime && summary && <div className="sample-source-strip">
+      {panel === "analysis" && desktopRuntime && <div className="sample-source-strip">
         <MapPin size={16} aria-hidden="true" />
         <div className="sample-source-info">
-          <strong>{summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置"}</strong>
-          <span>{positionLabel(summary.sample, manualCoordinates)}{summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}</span>
+          <strong>{summary ? (summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置") : "走航延迟与轨迹"}</strong>
+          <span>
+            {summary
+              ? `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${standaloneTrack ? ` · 轨迹 ${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点` : ""}`
+              : (standaloneTrack ? `已载入轨迹 ${standaloneTrack.fileName}（${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点）` : "未加载轨迹（支持直接载入 track.csv 或任务 ZIP）")}
+          </span>
         </div>
-        {loadedFile && (loadedFile.inspection.samples?.length ?? 0) > 1 && <button className="button secondary" type="button"
+        <button className="button secondary" type="button" onClick={() => setUnderwayDialogOpen(true)} disabled={fileBusy}>
+          <Clock3 size={16} aria-hidden="true" />走航延迟与轨迹
+        </button>
+        {summary && loadedFile && (loadedFile.inspection.samples?.length ?? 0) > 1 && <button className="button secondary" type="button"
           disabled={fileBusy || analyzing} onClick={() => setPendingFile({ ...loadedFile, initial: loadedOrigin })}>切换样本</button>}
-        <button className="button secondary" type="button" disabled={fileBusy} onClick={() => setCoordinateDialogOpen(true)}>设置坐标</button>
-        <button className="button secondary" type="button" onClick={() => setSaveSampleOpen(true)}
-          disabled={!result || dirty || analyzing || fileBusy}>保存采样数据</button>
+        {summary && <button className="button secondary" type="button" disabled={fileBusy} onClick={() => setCoordinateDialogOpen(true)}>设置坐标</button>}
+        {summary && <button className="button secondary" type="button" onClick={() => setSaveSampleOpen(true)}
+          disabled={!result || dirty || analyzing || fileBusy}>保存采样数据</button>}
       </div>}
       <main className="app-main" hidden={panel !== "analysis"}>
         <div className="workspace-grid">
@@ -622,10 +636,31 @@ export default function App() {
           setCoordinateDialogOpen(false);
         }} />}
       {saveSampleOpen && summary && result && <SaveSampleDialog summary={summary} result={result} manualCoordinates={manualCoordinates} curves={calibrationLibrary.curves}
-        onClose={() => setSaveSampleOpen(false)} onSaved={record => {
+        onClose={() => setSaveSampleOpen(false)} onSaved={saved => {
           setSaveSampleOpen(false);
-          setStatus(`已保存「${record.name}」到采样库。`);
+          if (Array.isArray(saved)) {
+            setStatus(`已按走航高平台保存 ${saved.length} 个采样点到采样库。`);
+          } else {
+            setStatus(`已保存「${saved.name}」到采样库。`);
+          }
         }} />}
+      {underwayDialogOpen && (
+        <UnderwaySettingsDialog
+          trackSummary={standaloneTrack}
+          onClose={() => setUnderwayDialogOpen(false)}
+          onUpdated={(nextTrack, nextResult, savedSettings) => {
+            setStandaloneTrack(nextTrack);
+            if (nextResult) {
+              setResult(nextResult);
+            }
+            if (savedSettings) {
+              setStatus(
+                `已保存走航流体延迟参数：τ1=${savedSettings.tau1IntakeToTeeS}s, τ2=${savedSettings.tau2TeeToDetectorS}s。`,
+              );
+            }
+          }}
+        />
+      )}
     </div>
   );
 }

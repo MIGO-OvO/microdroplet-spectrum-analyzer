@@ -172,6 +172,9 @@ pub fn analyze_dataset(
         droplet_statistics: Default::default(),
         used_cached_preprocess,
         warnings: Vec::new(),
+        underway_associations: Vec::new(),
+        underway_settings: None,
+        track_summary: None,
     };
 
     if let Err(message) = validation {
@@ -280,6 +283,9 @@ pub fn response_from_result(result: &FullAnalysisResult) -> AnalysisResponse {
         droplet_statistics: result.droplet_statistics.clone(),
         used_cached_preprocess: result.used_cached_preprocess,
         warnings: result.warnings.clone(),
+        underway_associations: result.underway_associations.clone(),
+        underway_settings: result.underway_settings.clone(),
+        track_summary: result.track_summary.clone(),
     }
 }
 
@@ -324,6 +330,10 @@ pub(crate) mod test_support {
             time_column_name: None,
             signal: Arc::new(signal),
             time: None,
+            detection_timestamps_ms: None,
+            missing_timestamp_rows: 0,
+            loop_indices: None,
+            track_load_warning: None,
             dropped_rows: 0,
         }
     }
@@ -337,6 +347,10 @@ pub(crate) mod test_support {
             time_column_name: Some("Time".into()),
             signal: Arc::new(signal),
             time: Some(Arc::new(time)),
+            detection_timestamps_ms: None,
+            missing_timestamp_rows: 0,
+            loop_indices: None,
+            track_load_warning: None,
             dropped_rows: 0,
         }
     }
