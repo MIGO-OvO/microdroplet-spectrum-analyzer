@@ -23,6 +23,7 @@ pub struct SampleMetadata {
     pub key: String,
     pub sample_id: Option<String>,
     pub mission_id: Option<String>,
+    pub mission_type: Option<String>,
     pub sample_name: Option<String>,
     pub started_at: Option<String>,
     pub latitude: Option<f64>,
@@ -48,6 +49,7 @@ pub fn find_column(columns: &[ColumnInfo], aliases: &[&str]) -> Option<usize> {
 pub struct SampleColumns {
     sample_id: Option<usize>,
     mission_id: Option<usize>,
+    mission_type: Option<usize>,
     sample_name: Option<usize>,
     started_at: Option<usize>,
     latitude: Option<usize>,
@@ -63,6 +65,7 @@ impl SampleColumns {
         let fields = Self {
             sample_id: find(&["sample_id", "sampleid", "样本编号", "采样编号"]),
             mission_id: find(&["mission_id", "missionid"]),
+            mission_type: find(&["mission_type"]),
             sample_name: find(&["sample_name", "samplename", "样本名称", "采样名称"]),
             started_at: find(&[
                 "sample_started_at",
@@ -77,6 +80,7 @@ impl SampleColumns {
             outcome: find(&["sample_outcome", "outcome"]),
         };
         (fields.sample_id.is_some()
+            || fields.mission_type.is_some()
             || fields.latitude.is_some()
             || fields.longitude.is_some()
             || fields.sample_name.is_some())
@@ -115,6 +119,7 @@ impl SampleGroups {
         let sample = &mut self.samples[index];
         for (saved, value) in [
             (&mut sample.sample_name, cell(fields.sample_name)),
+            (&mut sample.mission_type, cell(fields.mission_type)),
             (&mut sample.started_at, cell(fields.started_at)),
             (&mut sample.position_source, cell(fields.position_source)),
             (&mut sample.outcome, cell(fields.outcome)),

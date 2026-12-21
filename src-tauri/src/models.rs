@@ -487,6 +487,7 @@ pub struct Dataset {
     pub detection_timestamps_ms: Option<Arc<Vec<Option<f64>>>>,
     pub missing_timestamp_rows: usize,
     pub loop_indices: Option<Arc<Vec<Option<i64>>>>,
+    pub underway: Option<bool>,
     pub track_load_warning: Option<String>,
     pub dropped_rows: usize,
 }

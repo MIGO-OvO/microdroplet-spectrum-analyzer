@@ -131,7 +131,7 @@ fn refresh_underway_on_result(
         push_unique_warning(&mut result.warnings, &missing_warning);
     }
     if !result.droplet_measurements.is_empty()
-        && (track.is_some() || dataset.has_underway_loops())
+        && dataset.underway.unwrap_or_else(|| track.is_some() || dataset.has_underway_loops())
     {
         result.underway_associations = associate_droplets(
             &result.droplet_measurements,
@@ -195,6 +195,11 @@ pub async fn load_data_file(
         .sample_source
         .as_ref()
         .is_some_and(|prev| prev.path != source.path);
+    if session.track.as_deref().is_some_and(|track| !track.matches_mission(
+        source.metadata.as_ref().and_then(|m| m.mission_id.as_deref()))) || dataset.underway == Some(false) {
+        session.track = None;
+        session.track_is_manual = false;
+    }
     if loaded_track.is_some() {
         session.track = loaded_track.map(Arc::new);
         session.track_is_manual = false;
@@ -494,6 +499,11 @@ pub async fn load_track_file(
             .session
             .lock()
             .map_err(|_| "数据会话不可用。".to_owned())?;
+        let mission = session.sample_source.as_ref().and_then(|s| s.metadata.as_ref())
+            .and_then(|m| m.mission_id.as_deref());
+        if !track.matches_mission(mission) {
+            return Err("轨迹任务编号与当前分光数据不一致。".into());
+        }
         session.underway_generation += 1;
         session.track = Some(Arc::clone(&track));
         session.track_is_manual = true;
@@ -579,6 +589,9 @@ pub async fn save_underway_samples(
             })
             .ok_or("分析结果已更新，请使用当前结果保存走航点位。".to_owned())?;
         let source = session.sample_source.clone().ok_or("当前没有采样文件。")?;
+        if result.underway_associations.is_empty() {
+            return Err("当前结果没有走航点位。".into());
+        }
         let assoc_map: HashMap<usize, &DropletGeoAssociation> = result
             .underway_associations
             .iter()
@@ -922,6 +935,7 @@ mod tests {
             detection_timestamps_ms: None,
             missing_timestamp_rows: 0,
             loop_indices: None,
+            underway: None,
             track_load_warning: None,
             dropped_rows: 0,
         };

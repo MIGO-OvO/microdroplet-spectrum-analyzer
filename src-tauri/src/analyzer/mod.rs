@@ -333,6 +333,7 @@ pub(crate) mod test_support {
             detection_timestamps_ms: None,
             missing_timestamp_rows: 0,
             loop_indices: None,
+            underway: None,
             track_load_warning: None,
             dropped_rows: 0,
         }
@@ -350,6 +351,7 @@ pub(crate) mod test_support {
             detection_timestamps_ms: None,
             missing_timestamp_rows: 0,
             loop_indices: None,
+            underway: None,
             track_load_warning: None,
             dropped_rows: 0,
         }

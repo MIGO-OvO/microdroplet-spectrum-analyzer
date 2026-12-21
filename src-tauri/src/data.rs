@@ -352,6 +352,8 @@ pub fn load_with_track(
     let mut missing_timestamp_rows = 0;
     let mut extracted_loops: Vec<Option<i64>> = Vec::new();
     let mut any_loop = false;
+    let mut inline_cols = None;
+    let mut fixes: Vec<crate::underway::TrackPoint> = Vec::new();
     let mut dropped_rows = 0;
     let selected_key = request.sample_key.as_deref();
     let (
@@ -373,6 +375,27 @@ pub fn load_with_track(
                 find_column(cols, &["loop_index"]),
             )
         });
+        let indices = inline_cols.get_or_insert_with(|| {
+            ["track_received_at_ms", "track_wgs84_lat", "track_wgs84_lng", "track_valid",
+             "track_simulated", "track_preroll"].map(|name| find_column(cols, &[name]))
+        });
+        if let [Some(ts), Some(lat), Some(lng), valid, simulated, preroll] = *indices
+            && let Some(timestamp_ms) = cell(ts)
+            && fixes.last().is_none_or(|prev| prev.timestamp_ms < timestamp_ms)
+        {
+            let lat = cell(lat).filter(|v| (-90.0..=90.0).contains(v));
+            let lng = cell(lng).filter(|v| (-180.0..=180.0).contains(v));
+            let valid = valid.and_then(cell) != Some(0.0) && lat.is_some() && lng.is_some();
+            fixes.push(crate::underway::TrackPoint {
+                timestamp_ms,
+                wgs84_lat: if valid { lat } else { None },
+                wgs84_lng: if valid { lng } else { None },
+                valid,
+                position_source: Some(if valid { "gps" } else { "gps_lost" }.into()),
+                simulated: simulated.and_then(cell) == Some(1.0),
+                preroll: preroll.and_then(cell) == Some(1.0),
+            });
+        }
         let value = cell(request.data_column_index);
         let time_value = request.time_column_index.map(cell);
         if value.is_none() || time_value == Some(None) {
@@ -424,6 +447,26 @@ pub fn load_with_track(
         None if samples.len() > 1 => return Err("文件含多个样本，请选择一个样本载入。".into()),
         None => samples.pop(),
     };
+    let mission_id = sample.as_ref().and_then(|m| m.mission_id.clone());
+    let underway = match sample.as_ref().and_then(|m| m.mission_type.as_deref()) {
+        Some("underway_survey" | "survey") => Some(true),
+        Some("waypoint_sampling" | "waypoint" | "manual") => Some(false),
+        _ => None,
+    };
+    let (track, track_load_warning) = if underway == Some(false) {
+        (None, None)
+    } else if track.as_ref().is_some_and(|t| !t.matches_mission(mission_id.as_deref())) {
+        (None, Some("轨迹任务编号与分光数据不一致，已忽略外部轨迹。".into()))
+    } else {
+        (track, track_load_warning)
+    };
+    let track = if underway != Some(false) && !fixes.is_empty()
+        && track.as_ref().is_none_or(|t| !is_zip_path(original_path) && t.mission_id.is_none())
+    {
+        Some(TrackDataset { mission_id, file_name: "分光 CSV 内嵌轨迹".into(), points: fixes })
+    } else {
+        track
+    };
     if request.data_column_index >= columns.len()
         || request
             .time_column_index
@@ -456,6 +499,7 @@ pub fn load_with_track(
             detection_timestamps_ms,
             missing_timestamp_rows,
             loop_indices,
+            underway,
             track_load_warning,
             dropped_rows,
         },

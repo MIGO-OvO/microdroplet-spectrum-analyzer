@@ -150,6 +150,7 @@ export interface SampleCoordinates {
 }
 
 export interface SampleMetadata {
+  missionType?: string | null;
   key: string;
   sampleId: string | null;
   missionId: string | null;

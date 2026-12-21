@@ -556,7 +556,9 @@ export default function App() {
           <strong>{summary ? (summary.sample?.sampleName ?? summary.sample?.sampleId ?? "采样位置") : "走航延迟与轨迹"}</strong>
           <span>
             {summary
-              ? `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${standaloneTrack ? ` · 轨迹 ${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点` : ""}`
+              ? summary.sample?.missionType === "underway_survey"
+                ? `走航 · ${standaloneTrack ? `有效轨迹 ${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点` : "缺少轨迹，请载入完整任务 ZIP"} · 已定位 ${result?.underwayAssociations?.filter(p => p.wgs84Lat != null && p.wgs84Lng != null).length ?? 0}/${result?.underwayAssociations?.length ?? 0} 个高平台`
+                : `${positionLabel(summary.sample, manualCoordinates)}${summary.sample?.startedAt ? ` · ${summary.sample.startedAt}` : ""}${standaloneTrack ? ` · 轨迹 ${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点` : ""}`
               : (standaloneTrack ? `已载入轨迹 ${standaloneTrack.fileName}（${standaloneTrack.validPointCount}/${standaloneTrack.pointCount} 点）` : "未加载轨迹（支持直接载入 track.csv 或任务 ZIP）")}
           </span>
         </div>

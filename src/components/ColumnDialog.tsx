@@ -81,7 +81,7 @@ export function ColumnDialog({ inspection, initial, coordinatesByWindow, busy, o
                 </option>)}
               </select>
             </label>
-            <small>文件坐标 · {positionLabel(selectedSample)}{selectedSample?.startedAt ? ` · ${selectedSample.startedAt}` : ""}</small>
+            <small>{selectedSample?.missionType === "underway_survey" ? "连续走航 · 起点" : selectedSample?.missionType === "waypoint_sampling" ? "航点采样" : "文件坐标"} · {positionLabel(selectedSample)}{selectedSample?.startedAt ? ` · ${selectedSample.startedAt}` : ""}</small>
           </div>}
           <label className="field-stack">
             <span>信号列</span>

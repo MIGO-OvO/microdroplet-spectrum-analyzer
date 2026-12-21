@@ -117,7 +117,7 @@ export function SaveSampleDialog({ summary, result, manualCoordinates, curves, o
     (item) => item.wgs84Lat != null && item.wgs84Lng != null,
   );
   const canBatchUnderway = underwayAssociations.length > 0 && result.mode === "droplet";
-  const [batchUnderway, setBatchUnderway] = useState(canBatchUnderway && locatedAssociations.length > 0);
+  const [batchUnderway, setBatchUnderway] = useState(canBatchUnderway && (sample?.missionType === "underway_survey" || locatedAssociations.length > 0));
   const [includeUnlocated, setIncludeUnlocated] = useState(false);
   const [name, setName] = useState(sample?.sampleName ?? sample?.sampleId ?? summary.fileName.replace(/\.[^.]+$/, ""));
   const [analyte, setAnalyte] = useState("");

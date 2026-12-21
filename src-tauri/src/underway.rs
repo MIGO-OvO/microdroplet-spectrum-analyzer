@@ -127,11 +127,16 @@ pub struct TrackSummary {
 
 #[derive(Debug, Clone)]
 pub struct TrackDataset {
+    pub mission_id: Option<String>,
     pub file_name: String,
     pub points: Vec<TrackPoint>,
 }
 
 impl TrackDataset {
+    pub fn matches_mission(&self, mission: Option<&str>) -> bool {
+        self.mission_id.as_deref().zip(mission).is_none_or(|(a, b)| a == b)
+    }
+
     pub fn summary(&self) -> TrackSummary {
         let valid_point_count = self.points.iter().filter(|pt| pt.valid).count();
         TrackSummary {
@@ -312,6 +317,8 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
         .ok_or("轨迹 CSV 缺少纬度列（wgs84_lat / lat）。")?;
     let lng_col = find_header(&headers, &["wgs84_lng", "lng", "lon", "longitude", "经度"])
         .ok_or("轨迹 CSV 缺少经度列（wgs84_lng / lng）。")?;
+    let mission_col = find_header(&headers, &["mission_id"]);
+    let mut mission_id: Option<String> = None;
     let valid_col = find_header(&headers, &["valid"]);
     let source_col = find_header(&headers, &["position_source"]);
     let simulated_col = find_header(&headers, &["simulated"]);
@@ -323,6 +330,12 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
         .read_record(&mut row)
         .map_err(|error| format!("轨迹 CSV 数据行格式错误：{error}"))?
     {
+        if let Some(id) = mission_col.and_then(|i| row.get(i)).map(str::trim).filter(|s| !s.is_empty()) {
+            if mission_id.as_deref().is_some_and(|old| old != id) {
+                return Err("轨迹包含多个任务，请选择单个任务的轨迹。".into());
+            }
+            mission_id.get_or_insert_with(|| id.to_owned());
+        }
         let timestamp_ms = parse_optional_f64(&row, ts_ms_col)
             .or_else(|| parse_optional_f64(&row, ts_sec_col).map(|sec| sec * 1000.0));
         let Some(timestamp_ms) = timestamp_ms else {
@@ -404,6 +417,7 @@ pub fn load_track_from_reader<R: Read>(reader: R, file_name: String) -> Result<T
         deduped.push(pt);
     }
     Ok(TrackDataset {
+        mission_id,
         file_name,
         points: deduped,
     })
@@ -801,6 +815,55 @@ mod tests {
             confidence: 1.0,
             quality_flags: Vec::<QualityFlag>::new(),
         }
+    }
+
+    #[test]
+    fn ros_download_tracks_match_optical_frames_after_lag() {
+        use crate::{data, models::LoadDataRequest};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("survey.csv");
+        std::fs::write(&path, concat!(
+            "sample_id,mission_id,mission_type,received_at_ms,absorbance,loop_index,track_received_at_ms,track_wgs84_lat,track_wgs84_lng,track_valid,track_simulated,track_preroll\n",
+            "s1,m1,underway_survey,100000,0,1,100000,30,120,1,0,0\n",
+            "s1,m1,underway_survey,101000,0.1,2,100000,30,120,1,0,0\n",
+            "s1,m1,underway_survey,102000,0.2,3,102000,30.002,120,1,0,0\n",
+            "s1,m1,underway_survey,103000,0.3,4,103000,,,0,0,0\n",
+            "s1,m1,underway_survey,106000,0.4,5,,,,,,\n",
+        )).unwrap();
+        std::fs::write(dir.path().join("track.csv"),
+            "mission_id,received_at_ms,wgs84_lat,wgs84_lng\nother,101000,20,110\n").unwrap();
+        let load = |path: &Path| {
+            let path = path.display().to_string();
+            let inspection = data::inspect(&path).unwrap();
+            data::load_with_track(&LoadDataRequest { path, data_column_index: inspection.suggested_signal_column.unwrap(),
+                time_column_index: None, sample_key: None }, 1).unwrap()
+        };
+        let (ds, _, _) = load(&path);
+        assert!(ds.track_load_warning.as_deref().unwrap().contains("任务编号"));
+        let check = |path: &Path, count: usize| {
+            let (ds, meta, track) = load(path);
+            assert_eq!(ds.underway, Some(true));
+            assert_eq!(meta.unwrap().mission_type.as_deref(), Some("underway_survey"));
+            let track = track.unwrap();
+            assert_eq!(track.points.len(), count);
+            let result = associate_droplets(&[dummy_measurement(1, 1, 2)], &[],
+                ds.detection_timestamps_ms.as_deref().map(Vec::as_slice), ds.loop_indices.as_deref().map(Vec::as_slice),
+                Some(&track), &UnderwayLagSettings { tau1_intake_to_tee_s: 0.4, tau2_tee_to_detector_s: 0.6, max_track_gap_s: 5.0 });
+            assert_eq!(result[0].intake_time_ms, Some(101000.0));
+            assert_eq!(result[0].loop_index, Some(3));
+            assert!((result[0].wgs84_lat.unwrap() - 30.001).abs() < 1e-9);
+            assert!(!track.points.last().unwrap().valid);
+        };
+        check(&path, 3);
+        if let Ok(folder) = std::env::var("USV_TEST_ROS_DOWNLOADS") {
+            check(&Path::new(&folder).join("fixture.csv"), 3);
+            check(&Path::new(&folder).join("fixture.zip"), 4);
+        }
+        let fixed = std::fs::read_to_string(&path).unwrap().replace("underway_survey", "waypoint_sampling");
+        std::fs::write(&path, fixed).unwrap();
+        let (ds, _, track) = load(&path);
+        assert_eq!(ds.underway, Some(false));
+        assert!(track.is_none());
     }
 
     #[test]
